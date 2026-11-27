@@ -38,7 +38,7 @@ const HEARTBEAT_INTERVAL_MS = envMs('PRINT_BRIDGE_HEARTBEAT_MS', 30_000);
  */
 const ACK_TIMEOUT_MS = envMs('PRINT_BRIDGE_ACK_TIMEOUT_MS', HEARTBEAT_INTERVAL_MS * 3 + 5_000);
 /** A "served" session shorter than this is a flap, not a healthy session. */
-const FLAP_SESSION_MS = 10_000;
+const FLAP_SESSION_MS = envMs('PRINT_BRIDGE_FLAP_SESSION_MS', 10_000);
 
 function envMs(name: string, fallback: number): number {
   const n = Number(process.env[name]);
@@ -222,7 +222,26 @@ function describeSelf() {
     // Additive, and ABSENT while the LAN API is off, so a Bridge that never turned it on sends the
     // same heartbeat it always did.
     ...lanFields(),
+    // Additive (1.15.1): the same state the POS reads from /health, so the cloud can tell a bridge
+    // that is recovering from one that is fine. An older API strips the unknown key.
+    ...healthFields(),
   };
+}
+
+let healthProvider: (() => unknown) | null = null;
+
+/** Set by index.ts; kept as a hook so this module does not import the health module (a cycle). */
+export function setHeartbeatHealth(fn: (() => unknown) | null): void {
+  healthProvider = fn;
+}
+
+function healthFields(): { health?: unknown } {
+  if (!healthProvider) return {};
+  try {
+    return { health: healthProvider() };
+  } catch {
+    return {};
+  }
 }
 
 function lanFields(): { lan?: NonNullable<ReturnType<typeof lanReport>> } {
@@ -664,6 +683,11 @@ export async function reportResult(
 // Exported for tests only; `dispatch` is the real caller.
 export async function handlePrint(base: string, token: string, work: Extract<Work, { type: 'print' }>) {
   const { job } = work;
+  // Every outcome names the delivery it answers, so a report that arrives after the server has
+  // re-queued and re-claimed the job is ignored rather than applied to the new claim.
+  const attempt = typeof job.attempt === 'number' && Number.isInteger(job.attempt) && job.attempt >= 1 ? job.attempt : undefined;
+  const reportKept = (b: string, t: string, jobId: string, result: JobResult) =>
+    reportKeptResult(b, t, jobId, attempt === undefined ? result : { ...result, attempt });
 
   // A job pinned to another Bridge is that Bridge's to print. Nothing was sent, so `none` is exact.
   // The reason is `pin-mismatch` only when the last answer from the server proved it is a backend
@@ -799,7 +823,7 @@ export async function handlePrint(base: string, token: string, work: Extract<Wor
  * is gone. Saving first means a lost report is delivered later by the pump, and a process that
  * dies mid-report delivers it after the restart. Never rejects.
  */
-async function reportKept(base: string, token: string, jobId: string, result: JobResult): Promise<void> {
+async function reportKeptResult(base: string, token: string, jobId: string, result: JobResult): Promise<void> {
   const outbox = queue().outbox;
   outbox.save(jobId, result);
   if (await reportResult(base, token, jobId, result)) outbox.remove(jobId);
@@ -1016,7 +1040,7 @@ async function probeToken(base: string, token: string): Promise<number | null> {
  * going back over HTTP — reusing an endpoint that already exists is worth more than the round trip
  * it saves, and it means a half-built server side cannot lose a print result.
  */
-async function runSocketSession(base: string, token: string): Promise<SessionOutcome> {
+async function runSocketSession(base: string, token: string, signal?: AbortSignal): Promise<SessionOutcome> {
   // Reset so a session that never opens cannot leave the previous one's duration to be read as a flap.
   lastSessionMs = Number.POSITIVE_INFINITY;
   let client: Awaited<ReturnType<typeof connectWebSocket>>;
@@ -1140,6 +1164,11 @@ async function runSocketSession(base: string, token: string): Promise<SessionOut
     }
   }
 
+  // A relay restart (`restartRelay`) ends this session deliberately, from outside the loop.
+  const onAbort = () => client.close(1000, 'relay restart');
+  if (signal?.aborted) onAbort();
+  else signal?.addEventListener('abort', onAbort, { once: true });
+
   client.send(JSON.stringify({ type: 'hello', ...describeSelf() }));
   const beat = setInterval(() => client.send(JSON.stringify({ type: 'heartbeat', ...describeSelf() })), HEARTBEAT_INTERVAL_MS);
   beat.unref();
@@ -1156,6 +1185,7 @@ async function runSocketSession(base: string, token: string): Promise<SessionOut
   ackWatch.unref();
 
   const { code, reason, closed_by, error_code } = await client.closed;
+  signal?.removeEventListener('abort', onAbort);
   clearInterval(beat);
   clearInterval(ackWatch);
   lastSessionMs = Date.now() - sessionStart;
@@ -1187,6 +1217,81 @@ async function runSocketSession(base: string, token: string): Promise<SessionOut
 }
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/** The live loop's stop switch, and the promise that settles once it has really stopped. */
+let loopAbort: AbortController | null = null;
+let loopDone: Promise<void> | null = null;
+let restarting = false;
+
+/** A sleep that ends early when the loop is being stopped for a restart. */
+function loopSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(done, ms);
+    function done() {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      resolve();
+    }
+    signal.addEventListener('abort', done, { once: true });
+  });
+}
+
+/**
+ * Throw away the relay loop and start a fresh one, in this process.
+ *
+ * What a process restart used to be needed for — a socket the server stopped answering, a loop
+ * sleeping out a long backoff, a websocket fallback remembered past its usefulness, a loop that
+ * ended — without taking local printing down with it. The old loop is stopped and awaited (its
+ * sockets closed, its timers cleared) before the new one starts, so two loops never claim work at
+ * once. Resolves true when a fresh loop was started.
+ */
+export async function restartRelay(reason: string): Promise<boolean> {
+  if (restarting) return false;
+  restarting = true;
+  const startedAt = Date.now();
+  try {
+    const wasRunning = relayRunning;
+    log.info(`relay: restarting the relay connection (${reason})`, {
+      event: 'relay.restart', reason, was_running: wasRunning, transport: status.transport ?? undefined,
+    });
+    if (wasRunning && loopAbort) {
+      loopAbort.abort();
+      wakeWait?.();
+      // A handshake in progress has its own 15 s limit; nothing in the loop waits longer.
+      await Promise.race([loopDone, sleep(20_000)]);
+      if (relayRunning) {
+        log.error('relay: the old relay loop did not stop within 20s — not starting a second one', {
+          event: 'relay.restart_failed', reason, expected: false,
+        });
+        return false;
+      }
+    }
+    startRelay();
+    const ok = relayRunning;
+    log.info(ok ? `relay: fresh relay connection started in ${Date.now() - startedAt}ms` : 'relay: no relay connection to start (not paired)', {
+      event: ok ? 'relay.restarted' : 'relay.restart_skipped', duration_ms: Date.now() - startedAt,
+    });
+    return ok;
+  } finally {
+    restarting = false;
+  }
+}
+
+/**
+ * Marked connected, but nothing has come over the link for three heartbeats. Lets the watchdog
+ * treat a silent "connected" as down — before 1.15.1 it only logged `relay.stale` and waited.
+ */
+export function isRelayStale(now = Date.now()): boolean {
+  if (!status.connected) return false;
+  const last =
+    status.transport === 'long-poll'
+      ? diag.last_poll_ok_at
+      : serverAcks
+        ? Math.max(diag.last_frame_at ?? 0, diag.session_started_at ?? 0)
+        : null;
+  return last !== null && now - last > HEARTBEAT_INTERVAL_MS * 3;
+}
 
 /** A sleep that `wakeRelay` can cut short — used only while waiting out a rejected token. */
 let wakeWait: (() => void) | null = null;
@@ -1257,6 +1362,13 @@ export function startRelay(): void {
   }
 
   relayRunning = true;
+  const abort = new AbortController();
+  const signal = abort.signal;
+  loopAbort = abort;
+  let finishLoop!: () => void;
+  loopDone = new Promise<void>((resolve) => {
+    finishLoop = resolve;
+  });
 
   let base = relayUrl(state);
   let token = state.token;
@@ -1393,10 +1505,11 @@ export function startRelay(): void {
     let failures = 0;
     try {
       for (;;) {
+        if (signal.aborted) break;
         if (Date.now() >= wsBlockedUntil) {
           let outcome: SessionOutcome;
           try {
-            outcome = await runSocketSession(base, token);
+            outcome = await runSocketSession(base, token, signal);
           } catch (err) {
             // Never let a throw end the loop: the only way out of it is the process stopping.
             markDown();
@@ -1406,8 +1519,24 @@ export function startRelay(): void {
             });
             outcome = 'error';
           }
+          if (signal.aborted) break;
           if (outcome === 'revoked') {
             await waitOutRejection();
+            continue;
+          }
+          if (outcome === 'error' && Number.isFinite(lastSessionMs) && lastSessionMs >= FLAP_SESSION_MS) {
+            /*
+             * A session that had been working for a while dropped (1006, an ack timeout). Dial the
+             * socket again straight away instead of first sitting through a 25 s long-poll: on
+             * 2026-11-27 every one of 12 such drops was logged as "down 26s" and armed the
+             * watchdog, while the link was back within a second. If this dial fails too, the
+             * failed handshake leaves `lastSessionMs` infinite and the long-poll below takes over.
+             */
+            markDown();
+            log.info(`relay: websocket dropped after ${seconds(lastSessionMs)} — redialling`, {
+              event: 'relay.ws.redial', session_ms: lastSessionMs,
+            });
+            await loopSleep(RECONNECT_FLOOR_MS + Math.random() * 500, signal);
             continue;
           }
           if (outcome === 'served') {
@@ -1425,10 +1554,10 @@ export function startRelay(): void {
               log.warn(`relay: websocket flapping — reconnecting in ${Math.round(wait / 1000)}s`, {
                 event: 'relay.ws.flap', session_ms: lastSessionMs, wait_ms: wait,
               });
-              await sleep(wait);
+              await loopSleep(wait, signal);
             } else {
               failures = 0;
-              await sleep(RECONNECT_FLOOR_MS);
+              await loopSleep(RECONNECT_FLOOR_MS, signal);
             }
             continue;
           }
@@ -1462,7 +1591,7 @@ export function startRelay(): void {
             log.debug(`relay: websocket retry in ${Math.round(wait / 1000)}s`, {
               event: 'relay.ws.retry', wait_ms: wait, failures,
             });
-            await sleep(wait);
+            await loopSleep(wait, signal);
             continue;
           }
         }
@@ -1475,7 +1604,7 @@ export function startRelay(): void {
               headers: { Authorization: `Bearer ${token}` },
               // Comfortably longer than the server's wait, so a healthy long-poll is never cut
               // short by the client and mistaken for a network fault.
-              signal: AbortSignal.timeout((POLL_WAIT_S + 15) * 1000),
+              signal: AbortSignal.any([AbortSignal.timeout((POLL_WAIT_S + 15) * 1000), signal]),
             }
           );
 
@@ -1502,12 +1631,13 @@ export function startRelay(): void {
           if (res.status === 204) {
             // The normal, quiet path — not an error. Re-poll immediately with only enough
             // jitter to keep a fleet from synchronising.
-            await sleep(Math.random() * 250);
+            await loopSleep(Math.random() * 250, signal);
             continue;
           }
 
           await dispatch(base, token, (await res.json()) as Work);
         } catch (err) {
+          if (signal.aborted) break;
           markDown();
           status.last_error = describeError(err);
           noteTlsTrustFailure(err, base, 'poll');
@@ -1525,7 +1655,7 @@ export function startRelay(): void {
               status: (err as { status?: number }).status, repeated: pass.repeated || undefined,
             });
           }
-          await sleep(wait);
+          await loopSleep(wait, signal);
         }
       }
     } catch (err) {
@@ -1545,10 +1675,17 @@ export function startRelay(): void {
       clearInterval(beat);
       clearInterval(pump);
       relayRunning = false;
+      if (loopAbort === abort) loopAbort = null;
       markDown();
-      log.error('relay: the relay loop has exited — the bridge is offline until it is restarted', {
-        event: 'relay.loop.exited',
-      });
+      if (signal.aborted) {
+        log.info('relay: relay loop stopped for a restart', { event: 'relay.loop.stopped' });
+      } else {
+        // Not the end any more: the watchdog starts a fresh loop within a minute (`loop_restart`).
+        log.error('relay: the relay loop has exited — the watchdog will start it again', {
+          event: 'relay.loop.exited',
+        });
+      }
+      finishLoop();
     }
   })();
 }

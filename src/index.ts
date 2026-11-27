@@ -8,8 +8,14 @@ import { log } from './log.js';
 import { diagIntervalMs, startDiagnostics } from './diagnostics.js';
 import { keepWarmMs, startKeepWarm } from './keepwarm.js';
 import { startLan, type LanHandle } from './lan-server.js';
-import { enroll, isRelayRejected, isRelayRunning, markRelayShutdown, relayDiagnostics, relayStatus, relayUrl, startRelay, wakeRelay } from './relay.js';
-import { createWatchdog, fileBackoffStore, watchdogLimitMs } from './watchdog.js';
+import { enroll, isRelayRejected, isRelayRunning, isRelayStale, markRelayShutdown, relayDiagnostics, relayStatus, relayUrl, restartRelay, setHeartbeatHealth, startRelay, wakeRelay } from './relay.js';
+import { createWatchdog, fileBackoffStore, softResetGraceMs, watchdogLimitMs, type Watchdog } from './watchdog.js';
+import { bridgeAnswering, EXIT_ALREADY_RUNNING, EXIT_RESTART, healthHost, runSupervisorMain } from './supervisor.js';
+import { selfCommand } from './self-exec.js';
+import { beginRun, endRun } from './run-state.js';
+import { bridgeHealth, registerHealthSources, supervisedBy } from './bridge-health.js';
+import { onResume } from './power.js';
+import { spawn } from 'node:child_process';
 import { startPairing, stopPairing } from './pairing.js';
 import { queue } from './queue.js';
 import { defaultPrinter, findPrinter, loadRegistry, registryPath } from './registry.js';
@@ -18,6 +24,7 @@ import { resolveSample, sampleFor } from './samples.js';
 import { createBridgeServer, isTlsEnabled, parseTestPrintBody } from './server.js';
 import { loadState, saveState, stateDir, statePath } from './identity.js';
 import { warmTlsTrustStore } from './tls-warmup.js';
+import { relayFetch } from './relay-fetch.js';
 import { driverFor } from './transports/index.js';
 import { BRIDGE_SERVICE, BRIDGE_VERSION, RUNTIME } from './version.js';
 import { arch as osArch, hostname as osHostname, platform as osPlatform } from 'node:os';
@@ -56,6 +63,9 @@ Options:
                         Links this bridge to your organization so the POS can send it jobs
                         from any device, including a phone.
   --list-printers       List configured printers and everything this machine can see, then exit
+  --supervise           Run the bridge as a child process and start it again whenever it
+                        stops unexpectedly (what the Windows scheduled task runs)
+  --probe-relay         Exit 0 if this computer can reach the cloud API right now, else 1
   --test-print <id>     Print a test slip on a configured printer, then exit
     [--doc receipt|kitchen] [--station <code>]
                         Which slip: the customer receipt or a kitchen ticket with that
@@ -82,9 +92,10 @@ Environment:
   PRINT_BRIDGE_KEEPWARM_MS      Connect to each network printer this often, without printing,
                                 so it never falls asleep between tickets. 0 turns it off.
                                 (default 60000)
-  PRINT_BRIDGE_WATCHDOG_MINUTES  Restart this process if the cloud has been unreachable this
-                                long (it waits while jobs are printing, and waits longer after
-                                each restart that did not help). 0 turns it off. (default 15)
+  PRINT_BRIDGE_WATCHDOG_MINUTES  Repair the cloud connection in place once it has been down
+                                this long (awake time). The process restarts only when a fresh
+                                process can reach the cloud and this one cannot, and only under a
+                                supervisor. 0 turns it off. (default 15)
   PRINT_BRIDGE_SERVICE_CONTROL  on | off. 'off' removes the /service routes and the
                                 "This computer" card from the page.       (default on)
   PRINT_BRIDGE_MANAGED          What supervises this process, stamped by the installer:
@@ -143,12 +154,71 @@ if (enrollAt !== -1) {
       console.error(err instanceof Error ? err.message : String(err));
       process.exit(1);
     });
+} else if (args.includes('--supervise')) {
+  runSupervisorMain();
+} else if (args.includes('--probe-relay')) {
+  void probeRelay();
 } else if (args.includes('--list-printers')) {
   void listPrinters();
 } else if (testPrintAt !== -1) {
   void testPrint(args[testPrintAt + 1], optionValue('--doc'), optionValue('--station'));
 } else {
   runService();
+}
+
+/**
+ * `--probe-relay`: can a brand-new process reach the cloud API?
+ *
+ * Run by the watchdog when its own relay loop has been down for a while and a fresh loop did not
+ * help. This process has its own DNS lookups, TLS trust store and sockets, so its answer separates
+ * "the venue's internet is down" (exit 1: do nothing drastic) from "the internet is fine and the
+ * running bridge is stuck" (exit 0: only a restart helps). Any HTTP answer at all proves the path —
+ * even a 404 means DNS, TCP and TLS all worked. Sends no credential and changes nothing.
+ */
+async function probeRelay(): Promise<void> {
+  warmTlsTrustStore();
+  const base = relayUrl(loadState());
+  try {
+    const res = await relayFetch(`${base}/api/v1/modules/print/installer`, {
+      method: 'HEAD',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(Number(process.env.PRINT_BRIDGE_PROBE_TIMEOUT_MS) || 15_000),
+    });
+    await res.body?.cancel().catch(() => undefined);
+    console.log(`reachable: HTTP ${res.status}`);
+    process.exit(0);
+  } catch (err) {
+    console.log(`unreachable: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+}
+
+/** Run `--probe-relay` in a new process. Resolves true only on a clean "reachable". */
+function probeRelayFresh(): Promise<boolean> {
+  return new Promise((resolve) => {
+    try {
+      const { command, args: probeArgs } = selfCommand(['--probe-relay']);
+      const child = spawn(command, probeArgs, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+      let out = '';
+      child.stdout?.on('data', (b: Buffer) => {
+        if (out.length < 2000) out += b.toString();
+      });
+      const timer = setTimeout(() => child.kill(), 30_000);
+      child.once('error', () => {
+        clearTimeout(timer);
+        resolve(false);
+      });
+      child.once('exit', (code) => {
+        clearTimeout(timer);
+        log.info(`watchdog: fresh-process probe ${code === 0 ? 'reached' : 'could not reach'} the cloud (${out.trim() || `exit ${code}`})`, {
+          event: 'relay.watchdog.probe_result', reachable: code === 0, exit_code: code, detail: out.trim().slice(0, 200) || undefined,
+        });
+        resolve(code === 0);
+      });
+    } catch {
+      resolve(false);
+    }
+  });
 }
 
 /**
@@ -257,6 +327,9 @@ function runService(): void {
     event: 'app.starting', version: BRIDGE_VERSION, pid: process.pid, platform: process.platform,
     arch: process.arch,
     runtime: RUNTIME,
+    tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    supervised: supervisedBy() ?? undefined,
+    supervisor_pid: process.env.PRINT_BRIDGE_SUPERVISOR_PID?.trim() || undefined,
   });
   // The settings that shape connection and printing behaviour, as this process actually resolved
   // them. Support otherwise has to guess what a venue's bridge.env said. Nothing secret: the
@@ -292,11 +365,22 @@ function runService(): void {
   server.on('error', (err: NodeJS.ErrnoException) => {
     const fields = { event: 'server.listen_failed', host: HOST, port: PORT, err };
     if (err.code === 'EADDRINUSE') {
-      log.error(
-        `Port ${PORT} is already in use — another copy of the print bridge (or some other app) ` +
-          `is running. Stop it, or set PRINT_BRIDGE_PORT to a free port.`,
-        fields
-      );
+      // A second copy is the commonest cause, and the right answer is to leave the first one
+      // printing. Exit 3 tells a supervisor to stand by instead of restarting into the same wall.
+      void bridgeAnswering(PORT, healthHost(HOST)).then((other) => {
+        if (other) {
+          log.warn(`Port ${PORT} belongs to a Print Bridge that is already running — leaving it be`, {
+            event: 'server.already_running', host: HOST, port: PORT,
+          });
+          process.exit(EXIT_ALREADY_RUNNING);
+        }
+        log.error(
+          `Port ${PORT} is already in use by some other app. Stop it, or set PRINT_BRIDGE_PORT to a free port.`,
+          fields
+        );
+        process.exit(1);
+      });
+      return;
     } else if (err.code === 'EADDRNOTAVAIL' || err.code === 'EACCES') {
       log.error(`Cannot bind ${HOST}:${PORT} — ${err.code}. Check PRINT_BRIDGE_HOST.`, fields);
     } else {
@@ -323,6 +407,9 @@ function runService(): void {
      * the first request can arrive because this callback is what starts the accepting.
      */
     queue().load();
+    // Only the process that holds the port may claim the run record, for the same reason it alone
+    // may read the spool: a second copy losing EADDRINUSE must not overwrite the live one's.
+    beginRun(join(stateDir(), 'run.json'));
 
     const scheme = isTlsEnabled() ? 'https' : 'http';
     log.info(`${BRIDGE_SERVICE} v${BRIDGE_VERSION} listening on ${scheme}://${HOST}:${PORT}`, {
@@ -376,6 +463,21 @@ function runService(): void {
 
     diagnostics = startDiagnostics();
     keepWarm = startKeepWarm();
+    registerHealthSources({ reach: (id) => keepWarm?.reach(id) ?? { reachable: null, last_ok_at: null, checked_at: null } });
+    // The cloud gets the state, not the error text: `last_error` is whatever a failed fetch said
+    // and can carry an address. It stays on the till's own /health, where an operator reads it.
+    setHeartbeatHealth(() => {
+      const { last_error: _localOnly, ...health } = bridgeHealth();
+      return health;
+    });
+    // Woken from sleep: ask the cloud and the printers again now, not when their timers lapse.
+    onResume(() => {
+      wakeRelay();
+      // Sockets that slept through a minute or more are almost always dead even when they still
+      // read as connected; a fresh loop costs a second, waiting for the ack timeout costs 95.
+      if (isRelayRunning()) void restartRelay('resumed from sleep');
+      void keepWarm?.pass();
+    });
 
     /*
      * The LAN print API (M5): a second listener, started only when `<stateDir>/lan.json` enables
@@ -456,10 +558,14 @@ function runService(): void {
   });
   // The last line any process writes. Paired with `server.shutdown`, it tells a clean stop from a
   // crash (no shutdown line) and a watchdog restart (exit 1) apart from a service stop (exit 0).
+  // Why this process is stopping, once something has decided it is. Read by the exit handler below.
+  let stopReason: string | null = null;
   process.on('exit', (code) => {
     log.info(`exiting with code ${code} after ${Math.round(process.uptime())}s`, {
       event: 'process.exit', code, uptime_s: Math.round(process.uptime()),
     });
+    // Not reached by a kill, which is exactly how the next run tells the two apart.
+    endRun(stopReason ?? `exit ${code}`, code);
   });
 
   /*
@@ -477,6 +583,8 @@ function runService(): void {
   const stop = (exitCode: number, why: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    stopReason = why;
+    endRun(why, exitCode);
     // The relay is not closed here — the process exit ends it — so the server sees this as an
     // abnormal close. Recording the session that was open is what lets the two logs be matched.
     const relay = relayDiagnostics();
@@ -521,20 +629,36 @@ function runService(): void {
 
   registerStopper((exitCode) => stop(exitCode, 'service-request'));
 
-  createWatchdog({
+  /*
+   * Who would start this process again if it exited. Only then may the watchdog ask for a
+   * restart; on a Windows till still running the 1.15.0 launcher (no `--supervise`), Task Scheduler
+   * is known not to, so the watchdog repairs in place and never exits.
+   */
+  const supervisor = supervisedBy();
+  const canRestart = supervisor === 'self' || (supervisor !== null && /^(launchd|systemd|container)/.test(supervisor));
+  const watchdog: Watchdog = createWatchdog({
     limitMs: watchdogLimitMs(),
-    // Not mid-service: a restart takes local printing down too, and local printing does not need
-    // the cloud that is being waited for. Five minutes of quiet is "between rushes".
+    softResetGraceMs: softResetGraceMs(),
+    // Drills only: a shorter tick so a recovery can be watched in seconds. Never set on a till.
+    intervalMs: Number(process.env.PRINT_BRIDGE_WATCHDOG_TICK_MS) >= 100 ? Number(process.env.PRINT_BRIDGE_WATCHDOG_TICK_MS) : undefined,
+    // Not mid-service: a restart takes local printing down for a few seconds. Five minutes of
+    // quiet is "between rushes".
     inUse: () => queue().isInUse(5 * 60_000),
-    // So an outage that outlasts a restart does not restart the bridge again every 15 minutes.
+    // So a repair that did not help is not repeated at once, even across a restart.
     backoff: fileBackoffStore(join(stateDir(), 'watchdog.json')),
     probe: () => {
       const st = relayStatus();
-      return { enrolled: st.enrolled, connected: st.connected, rejected: isRelayRejected(), running: isRelayRunning() };
+      return {
+        enrolled: st.enrolled, connected: st.connected, rejected: isRelayRejected(), running: isRelayRunning(),
+        stale: isRelayStale(),
+      };
     },
-    // Exit code 1: a Windows scheduled task only restarts on failure (see above).
-    exit: (reason) => stop(1, `watchdog: ${reason}`),
+    softReset: (reason) => void restartRelay(`watchdog: ${reason}`),
+    probeFresh: probeRelayFresh,
+    // 75 = "restart me": the built-in supervisor starts it again at once; launchd/systemd do too.
+    restart: canRestart ? (reason) => stop(EXIT_RESTART, `watchdog: ${reason}`) : undefined,
   });
+  registerHealthSources({ watchdog: () => watchdog.state() });
 
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     process.on(signal, () => stop(0, signal));

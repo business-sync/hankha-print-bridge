@@ -43,4 +43,10 @@ if exist "%LOGFILE%" (
 echo. >> "%LOGFILE%"
 echo ==== started %DATE% %TIME% ==== >> "%LOGFILE%"
 if exist "%DATADIR%\lan.json" echo lan.json present: the bridge decides from its contents whether to open the LAN print API >> "%LOGFILE%"
-"%~dp0hankha-print-bridge.exe" >> "%LOGFILE%" 2>&1
+rem  --supervise: the bridge runs as a child of a small supervisor in the same exe, which starts it
+rem  again whenever it stops for any reason but a deliberate one (exit 0). Task Scheduler's own
+rem  restart-on-failure never fired on a till (13 exits in a row in one venue's log), and the task's
+rem  5-minute repeat only arms at a real boot. The supervisor writes bridge.log itself (--log) so it
+rem  can rotate it while running; anything the runtime prints outside the logger goes to
+rem  supervisor.out beside it.
+"%~dp0hankha-print-bridge.exe" --supervise --log "%LOGFILE%" >> "%LOGDIR%\supervisor.out" 2>&1

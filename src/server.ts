@@ -1,4 +1,5 @@
 import { timingSafeEqual } from 'node:crypto';
+import { bridgeHealth, type BridgeHealth } from './bridge-health.js';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { createServer as createTlsServer } from 'node:https';
 import { readFileSync } from 'node:fs';
@@ -1178,6 +1179,10 @@ export function createBridgeServer(): Server {
         relay: relayStatus(),
         printers: registry.printers.length,
         queue: queue().pending(),
+        // Additive (1.15.1): healthy | cloud_offline | recovering | degraded, and the evidence for
+        // it — when it started, why the last run ended, whether the cloud link is being repaired,
+        // which printers are not answering, when paper last came out. Memory reads only.
+        ...healthFields(),
       });
       return;
     }
@@ -1446,4 +1451,14 @@ export function createBridgeServer(): Server {
 
   const tls = tlsOptions();
   return tls ? createTlsServer(tls, handler) : createServer(handler);
+}
+
+/** `state` + `health` for `/health`. A failure here must never take the liveness answer down with it. */
+function healthFields(): { state?: string; health?: BridgeHealth } {
+  try {
+    const health = bridgeHealth();
+    return { state: health.state, health };
+  } catch {
+    return {};
+  }
 }

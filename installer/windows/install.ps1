@@ -195,31 +195,53 @@ $settings = New-ScheduledTaskSettingsSet `
   -ExecutionTimeLimit ([TimeSpan]::Zero) `
   -RestartInterval (New-TimeSpan -Minutes 1) -RestartCount 999
 
-# Backstop: RestartOnFailure only fires when the task ENDS in an error. A process that exits
-# cleanly, or is killed, leaves the task simply "not running" and nothing brings it back until
-# reboot. A repeating trigger re-runs it every five minutes, which IgnoreNew turns into a no-op
-# whenever it is already up — so this costs nothing and self-heals everything else.
+# Three triggers, each able to start the bridge on its own; MultipleInstances IgnoreNew turns every
+# one that fires while it is already up into a no-op.
+#
+#  - At startup: the normal start.
+#  - Every 5 minutes from NOW: the backstop for a supervisor that was itself killed (an installer,
+#    Task Manager). Until 1.15.1 this repetition was copied onto the startup trigger, which only
+#    starts counting at a real boot — so after an install or upgrade it did nothing until the next
+#    reboot, and a till that sleeps overnight instead of rebooting never got one. One venue's bridge
+#    stayed down for almost two hours that way.
+#  - At logon: a till that was off when a 5-minute slot passed, or whose boot trigger was skipped
+#    by Fast Startup, is covered as soon as someone signs in.
+#
+# Restarting the bridge after it stops is the job of the supervisor inside the exe (print-bridge.cmd
+# runs it with --supervise), not of RestartInterval: Task Scheduler never restarted the bridge after
+# any of the 13 exits in that venue's log. The RestartInterval setting above stays as a harmless extra.
 #
 # No -RepetitionDuration, on purpose: leaving it out is how the task XML says "indefinitely".
 # The old idiom, ([TimeSpan]::MaxValue), is serialised as P99999999DT23H59M59S, which Task
 # Scheduler on current Windows 10/11 builds rejects at registration (0x80041318, "The task XML
 # contains a value which is incorrectly formatted or out of range") — and it rejected the WHOLE
 # task, so nothing was registered and every install died right here.
-$heartbeat = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5)
-$withHeartbeat = New-ScheduledTaskTrigger -AtStartup
-$withHeartbeat.Repetition = $heartbeat.Repetition
+$atStartup = New-ScheduledTaskTrigger -AtStartup
+$everyFiveMinutes = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
+$atLogOn = New-ScheduledTaskTrigger -AtLogOn
 
 $description = 'Lets the POS terminal print to network printers.'
 try {
   Register-ScheduledTask -TaskName $TaskName -Action $action -Principal $principal `
-    -Settings $settings -Trigger $withHeartbeat -Description $description -Force | Out-Null
+    -Settings $settings -Trigger @($atStartup, $everyFiveMinutes, $atLogOn) -Description $description -Force | Out-Null
 } catch {
-  # The heartbeat is the only part of the task that varies by Windows build. Boot + restart-
-  # on-failure alone is still a working install, so never fail the whole setup over the extra.
+  # The repeating trigger is the only part of the task that varies by Windows build. Boot + logon
+  # plus the supervisor is still a working install, so never fail the whole setup over the extra.
   # If THIS registration fails too, the error is real and the script stops on it as before.
-  Write-Warning "Could not register the 5-minute self-heal trigger ($($_.Exception.Message)). The bridge will still start at boot and restart after a crash."
+  Write-Warning "Could not register the 5-minute self-heal trigger ($($_.Exception.Message)). The bridge will still start at boot and logon, and its supervisor restarts it after a crash."
   Register-ScheduledTask -TaskName $TaskName -Action $action -Principal $principal `
-    -Settings $settings -Trigger (New-ScheduledTaskTrigger -AtStartup) -Description $description -Force | Out-Null
+    -Settings $settings -Trigger @($atStartup, $atLogOn) -Description $description -Force | Out-Null
+}
+
+# Say what was actually registered, so an install log shows whether the self-heal is armed.
+try {
+  foreach ($t in (Get-ScheduledTask -TaskName $TaskName).Triggers) {
+    $kind = $t.CimClass.CimClassName -replace '^MSFT_Task', '' -replace 'Trigger$', ''
+    $every = if ($t.Repetition -and $t.Repetition.Interval) { " every $($t.Repetition.Interval)" } else { '' }
+    Write-Host "  trigger: $kind$every"
+  }
+} catch {
+  Write-Warning "Could not read back the task's triggers: $($_.Exception.Message)"
 }
 
 Start-ScheduledTask -TaskName $TaskName

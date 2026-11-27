@@ -18,9 +18,17 @@ describe('localStamp', () => {
    * The plain log is what a venue sends in when printing breaks, and without a time on each line
    * it could say what happened but never when.
    */
-  it('renders the local clock, zero-padded, to the second', () => {
-    assert.equal(localStamp(new Date(2026, 0, 5, 7, 3, 9)), '2026-01-05 07:03:09');
-    assert.equal(localStamp(new Date(2026, 9, 22, 13, 46, 56)), '2026-10-22 13:46:56');
+  it('renders the local clock, zero-padded, to the second, with the UTC offset', () => {
+    const offset = (d: Date) => {
+      const m = -d.getTimezoneOffset();
+      const two = (n: number) => String(n).padStart(2, '0');
+      return `${m >= 0 ? '+' : '-'}${two(Math.floor(Math.abs(m) / 60))}${two(Math.abs(m) % 60)}`;
+    };
+    const a = new Date(2026, 0, 5, 7, 3, 9);
+    const b = new Date(2026, 9, 22, 13, 46, 56);
+    assert.equal(localStamp(a), `2026-01-05 07:03:09 ${offset(a)}`);
+    assert.equal(localStamp(b), `2026-10-22 13:46:56 ${offset(b)}`);
+    assert.match(localStamp(b), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{4}$/);
   });
 });
 
@@ -80,12 +88,12 @@ describe('rendering', () => {
   it('keeps the prose of an info line and appends the fields', () => {
     assert.equal(
       renderText(record(), at),
-      '2026-10-22 18:49:10 queue: job 7 printed on bill in 2ms {event=queue.done job_id=7 duration_ms=2}'
+      `${localStamp(at)} queue: job 7 printed on bill in 2ms {event=queue.done job_id=7 duration_ms=2}`
     );
   });
 
   it('tags non-info lines with their level', () => {
-    assert.match(renderText(record({ level: 'warn' }), at), /^2026-10-22 18:49:10 WARN queue:/);
+    assert.match(renderText(record({ level: 'warn' }), at), /^2026-10-22 18:49:10 [+-]\d{4} WARN queue:/);
   });
 
   it('holds every value and the message to one line', () => {
