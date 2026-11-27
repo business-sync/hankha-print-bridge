@@ -42,6 +42,7 @@ import { log } from './log.js';
 import { FAULT_TEXT, readPrinterStatus, StatusReadback, type ReadbackSummary, type StatusReadOptions, type StatusReading } from './printer-status.js';
 import { findPrinter, loadRegistry, type PrinterRecord } from './registry.js';
 import { ResultOutbox } from './result-outbox.js';
+import { noteJobOutcome } from './print-outcomes.js';
 import { driverFor } from './transports/index.js';
 import type { SendOptions } from './transports/transport.js';
 
@@ -77,6 +78,12 @@ export interface JobResult {
   confirmed?: boolean;
   /** What the status read found, for a printer that opted in and was asked. */
   readback?: ReadbackSummary;
+  /**
+   * Relay jobs only: which delivery of the job this outcome belongs to (the claim frame's
+   * `attempt`). Sent with the result so the server ignores a stale report instead of applying it
+   * to a later claim of the same job. Absent for local jobs.
+   */
+  attempt?: number;
 }
 
 export interface JobRecord {
@@ -1108,6 +1115,7 @@ export class PrintQueue {
      * already settled and discards.
      */
     this.rememberSettled(job);
+    noteJobOutcome(job);
     // The server has not been told yet. Written before anything can go wrong with the report, and
     // before the spool file goes, so a job whose answer is lost is still reported after a restart.
     if (job.source === 'relay' && job.result) this.outbox.save(job.job_id, job.result);

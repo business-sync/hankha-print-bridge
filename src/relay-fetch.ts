@@ -27,6 +27,7 @@
  * Under Node (the container, `npm run dev`, the tests) `fetch` is undici, which takes no `tls`
  * option and has never shown the fault; the retry is skipped there.
  */
+import { randomBytes } from 'node:crypto';
 import { log } from './log.js';
 import { tlsTrustCode } from './tls-trust.js';
 import { bundledAndExtraRoots } from './tls-warmup.js';
@@ -134,8 +135,26 @@ export function createRelayFetch(initial: RelayFetchDeps): RelayFetch {
 
 /** The instance the relay and the pairing flow share, so one latch covers both. */
 export const relayFetch = createRelayFetch({
-  fetchImpl: (url, init) => globalThis.fetch(url, init as RequestInit),
+  fetchImpl: (url, init) => globalThis.fetch(url, withRequestId(init) as RequestInit),
   isBun: Boolean(process.versions.bun),
   roots: bundledAndExtraRoots,
   runtime: RUNTIME,
 });
+
+/**
+ * Every relay request carries its own `X-Request-Id` (`br-` + 16 hex), which the API honours and
+ * writes into its own logs — so a failure on either side can be found on the other.
+ */
+export function withRequestId(init: RelayRequestInit | undefined): RelayRequestInit {
+  const id = `br-${randomBytes(8).toString('hex')}`;
+  const given = init?.headers;
+  if (given instanceof Headers || Array.isArray(given)) {
+    const headers = new Headers(given);
+    if (!headers.has('x-request-id')) headers.set('X-Request-Id', id);
+    return { ...(init ?? {}), headers };
+  }
+  // A plain object stays a plain object: callers (and their tests) read it back as one.
+  const plain = { ...((given as Record<string, string> | undefined) ?? {}) };
+  if (!Object.keys(plain).some((k) => k.toLowerCase() === 'x-request-id')) plain['X-Request-Id'] = id;
+  return { ...(init ?? {}), headers: plain };
+}

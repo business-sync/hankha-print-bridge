@@ -205,10 +205,15 @@ export async function restartService(report: ServiceReport): Promise<ActionOutco
     return { ok: false, reason: 'no-lifecycle', detail: 'this process has no graceful stop registered' };
   }
 
-  let method: 'supervisor' | 'task-run' | 'error-exit' = 'supervisor';
+  let method: 'supervisor' | 'task-run' | 'error-exit' | 'self-supervisor' = 'supervisor';
   let exitCode = 0;
 
-  if (report.manager === 'scheduled-task') {
+  if (process.env.PRINT_BRIDGE_SUPERVISED?.trim() === 'self') {
+    // Started by `--supervise` (1.15.1 launcher): exit 75 and it is started again at once, with no
+    // helper, no Task Scheduler, and no window in which `IgnoreNew` can drop the /Run.
+    method = 'self-supervisor';
+    exitCode = 75;
+  } else if (report.manager === 'scheduled-task') {
     if (spawnWindowsHelper('restart', report)) {
       method = 'task-run';
     } else {
@@ -226,7 +231,7 @@ export async function restartService(report: ServiceReport): Promise<ActionOutco
   scheduleStop(exitCode);
   invalidateServiceReport();
 
-  return { ok: true, method, expect_back_in_s: method === 'error-exit' ? 75 : 20 };
+  return { ok: true, method, expect_back_in_s: method === 'error-exit' ? 75 : method === 'self-supervisor' ? 5 : 20 };
 }
 
 /* ------------------------------------------------------------------ autostart */

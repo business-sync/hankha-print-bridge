@@ -132,8 +132,12 @@ describe('a second copy of the bridge', () => {
         second.exited,
         new Promise<'hung'>((resolve) => setTimeout(() => resolve('hung'), 20_000)),
       ]);
-      assert.equal(code, 1, `the second copy should have refused to start:\n${second.output()}`);
-      assert.match(second.output(), /already in use/);
+      // 3, not 1 (since 1.15.1): the port belongs to a Print Bridge that answers /health, so a
+      // supervisor stands by instead of restarting the second copy into the same wall.
+      assert.equal(code, 3, `the second copy should have refused to start:\n${second.output()}`);
+      assert.match(second.output(), /already running/);
+      assert.match(second.output(), /event=server\.already_running/);
+      assert.doesNotMatch(second.output(), /event=app\.previous_run/, 'the second copy must not claim the run record');
 
       // Give a copy that wrongly dialled out time to be seen doing it.
       await new Promise((r) => setTimeout(r, 500));

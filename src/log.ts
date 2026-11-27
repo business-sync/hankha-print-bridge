@@ -48,7 +48,7 @@ export function logEnabled(level: LogLevel): boolean {
   return LEVEL_ORDER[level] >= LEVEL_ORDER[configuredLevel()];
 }
 
-function jsonFormat(): boolean {
+export function jsonFormat(): boolean {
   return process.env.PRINT_BRIDGE_LOG_FORMAT?.trim().toLowerCase() === 'json';
 }
 
@@ -235,7 +235,7 @@ function textValue(value: unknown): string {
 }
 
 /**
- * `2026-10-22 13:46:57` in the computer's own clock — the time the shop owner reading the file
+ * `2026-10-22 13:46:57 +0700` in the computer's own clock — the time the shop owner reading the file
  * lives in, and the time on the launcher's `==== started ====` banner beside it.
  *
  * Without one, a log sent in by a venue could say WHAT happened but never WHEN: whether two
@@ -243,14 +243,18 @@ function textValue(value: unknown): string {
  */
 export function localStamp(at: Date): string {
   const two = (n: number) => String(n).padStart(2, '0');
+  // The offset, so a log sent from a till can be lined up with the server's UTC logs without
+  // asking which timezone the till was in (`2026-11-27 12:12:39 +0700`).
+  const off = -at.getTimezoneOffset();
+  const zone = `${off >= 0 ? '+' : '-'}${two(Math.floor(Math.abs(off) / 60))}${two(Math.abs(off) % 60)}`;
   return (
     `${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())} ` +
-    `${two(at.getHours())}:${two(at.getMinutes())}:${two(at.getSeconds())}`
+    `${two(at.getHours())}:${two(at.getMinutes())}:${two(at.getSeconds())} ${zone}`
   );
 }
 
 /**
- * `2026-10-22 13:46:57 WARN relay: … {event=relay.retry wait_ms=1000}`. Info lines carry no level
+ * `2026-10-22 13:46:57 +0700 WARN relay: … {event=relay.retry wait_ms=1000}`. Info lines carry no level
  * tag, so the prose a venue is used to reading starts exactly where it always did.
  */
 export function renderText(record: LogRecord, at: Date): string {

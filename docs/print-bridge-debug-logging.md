@@ -173,7 +173,10 @@ The events most useful for a disconnect or a missing ticket. Levels are the defa
 ### Process
 | Event | Level | Key fields |
 |---|---|---|
-| `app.starting` | info | version, pid, platform, arch, runtime |
+| `app.starting` | info | version, pid, platform, arch, runtime, **tz** (UTC offset; text log stamps carry it too since 1.15.1), supervised, supervisor_pid |
+| `app.previous_run` | info, or warn when it did not end cleanly | **ended** (`clean` / `restart_requested` / `watchdog` / `killed_or_crashed` / `reboot_or_power_loss` / `first_run`), ended_at, reason, previous_version, uptime_s, starts, unexpected_ends, self_restarts. From `run.json` in the state directory: the answer to "why did it stop?" that no earlier version left behind |
+| `power.resume` | info | slept_ms. A timer fired a minute or more late: the computer slept (replaces the 12-hour "event loop blocked" warning). The relay and the printers are asked again at once |
+| `server.already_running` | warn | port. Another bridge answers on this port: this copy exits 3 and its supervisor waits on standby |
 | `app.config` | info | host, port, log_level, log_format, relay_transport, watchdog_ms, diag_interval_ms, auth_required, … |
 | `tls.warmup` | debug | roots, duration_ms, runtime. The root-certificate setup finished on the main thread before the first connection (see `src/tls-warmup.ts`) |
 | `server.listening` | info | host, port, scheme |
@@ -187,8 +190,30 @@ The events most useful for a disconnect or a missing ticket. Levels are the defa
 
 **Reading the end of a run:**
 - `server.shutdown` then `process.exit` is a clean stop.
-- A `==== started ====` banner with neither before it is a crash or a forced kill.
-- exit 1 after `relay.watchdog.restart` is a watchdog restart.
+- A `==== started ====` banner with neither before it is a crash or a forced kill. Since 1.15.1
+  the next run says so itself: `app.previous_run ended=killed_or_crashed` (or
+  `reboot_or_power_loss` when the computer restarted in between).
+- exit **75** after `relay.watchdog.restart` is a supervised restart of a proven-stuck process
+  (1.15.1). Before 1.15.1 the watchdog exited 1 after 15 minutes without the cloud, whatever the
+  cause — the 2026-11-27 incident.
+
+**Exit codes (1.15.1):** `0` deliberate stop (the supervisor stops too) · `75` restart me now ·
+`3` another bridge already holds the port (standby) · `2` configuration error (retry after
+60 s) · anything else is a crash (restart with backoff).
+
+### Supervisor (Windows, `--supervise`, 1.15.1)
+The scheduled task starts `hankha-print-bridge.exe --supervise`, which runs the real bridge as
+its child and restarts it. Its lines carry `service=supervisor` and go to the same log.
+
+| Event | Level | Key fields |
+|---|---|---|
+| `supervisor.starting` / `supervisor.stopping` | info | pid, log; signal |
+| `supervisor.child_started` | info | child_pid, restarts |
+| `supervisor.child_exit` | info (code 0) or warn | code, signal, uptime_s, **restart_in_ms**, restarts, meaning |
+| `supervisor.crash_loop` | error | restarts_10m (5 or more in 10 minutes) — fix the cause; the supervisor keeps going at 60 s |
+| `supervisor.standby` / `supervisor.takeover` | info | another bridge holds the port; it stopped answering and this one starts |
+| `supervisor.child_unresponsive` | error | missed health checks; the child is replaced |
+| `supervisor.spawn_failed` / `supervisor.child_error` / `supervisor.log_failed` | error | error_* |
 
 ### Relay (the cloud connection)
 | Event | Level | Key fields |
@@ -215,8 +240,19 @@ The events most useful for a disconnect or a missing ticket. Levels are the defa
 | `relay.token_switched` | info | bridge_id |
 | `relay.stale` | warn, gated | transport, silent_ms. Marked connected, but nothing has arrived for more than 3 heartbeats |
 | `relay.reconnect_storm` | warn, gated | reconnects_last_hour (more than 20) |
-| `relay.watchdog.armed` / `relay.watchdog.cleared` / `relay.watchdog.restart` | info / info / error | limit_ms; down_ms, because; down_ms |
-| `relay.loop.exited` | error | should never appear: the bridge is offline until restarted |
+| `relay.ws.redial` | info | session_ms. A websocket that had worked dropped: dialled again at once instead of sitting through a 25 s long-poll first (every drop on 2026-11-27 read "down 26s") |
+| `relay.restart` / `relay.restarted` / `relay.restart_skipped` / `relay.restart_failed` | info / info / info / error | reason; duration_ms. The relay loop replaced in place: old sockets closed, a hanging poll aborted, then a fresh loop |
+| `relay.loop.stopped` | info | the old loop ended because it was replaced |
+| `relay.watchdog.armed` / `relay.watchdog.cleared` | info | limit_ms; down_ms, because. Counts **awake** time only (1.15.1): sleep is not an outage |
+| `relay.watchdog.soft_reset` | warn | down_ms, attempts. Step 1 at the limit: restart the relay connection in place. Never exits |
+| `relay.watchdog.probe` / `relay.watchdog.probe_result` | info | reachable, exit_code. Step 2: a fresh process (`--probe-relay`) tries the cloud |
+| `relay.watchdog.network_down` | warn | a fresh process cannot reach the cloud either: the network, not the bridge. Keeps printing locally, backs off (15 min → 6 h), never exits |
+| `relay.watchdog.stuck` | error | a fresh process reaches the cloud and this one cannot: this process is stuck |
+| `relay.watchdog.deferred` | info | the stuck restart waits for the print queue to be quiet |
+| `relay.watchdog.restart` | error | exit 75, only under a supervisor (`--supervise`, launchd, systemd, a container) |
+| `relay.watchdog.no_supervisor` | warn | stuck, but nothing would start it again: stays up and keeps retrying |
+| `relay.watchdog.loop_restart` | warn | the relay loop was not running while paired; started again |
+| `relay.loop.exited` | error | should never appear; since 1.15.1 the watchdog starts the loop again within one interval |
 | `relay.dispatch.failed` | error | kind, error_* |
 | `relay.tls.untrusted` | warn, gated | **kind** (`runtime` / `intercepted` / `unverified`), code, host, **origin** (`websocket` / `poll` / `heartbeat` / `result` / `scan`), runtime, issuer, subject, fingerprint_sha256, valid_from, valid_to, self_signed, authorized, authorization_error, explicit_roots, repeated. The verdict on a certificate a relay request refused — see README "The bridge cannot verify api.hankha.la". `runtime` means the certificate is real and this build refused it (update the bridge); `intercepted` means a program on the PC re-signs HTTPS (the issuer names it) |
 | `relay.tls.explicit_roots` | warn, once per process | code, host, runtime, roots. A relay request verified only once the bundled roots were passed to `fetch` explicitly: the runtime's own trust store was wrong (oven-sh/bun #28612). Every later relay request carries them; the bridge works, and should be updated |
@@ -266,9 +302,14 @@ The events most useful for a disconnect or a missing ticket. Levels are the defa
    - `stalled_timers` means a background task died.
 5. **If it is marked connected but nothing prints,** look for `relay.stale`. The watchdog doesn't
    act on this state, so check whether `relay_since_poll_ok_ms` keeps growing in the snapshots.
-6. **If the process restarted:** `relay.watchdog.armed` and then `relay.watchdog.restart` mean
-   15 minutes down while paired. A banner with no `server.shutdown` before it means a crash; look
-   for `process.uncaught_exception`.
+6. **If the process restarted:** read `app.previous_run` on the new run first. `relay.watchdog.restart`
+   (exit 75) is a supervised restart of a process proven stuck; `supervisor.child_exit` gives the
+   code and how soon it came back. A banner with no `server.shutdown` before it means a crash or a
+   kill; look for `process.uncaught_exception`.
+7. **If it stopped and never came back (≤ 1.15.0 on Windows):** the last line is
+   `watchdog: relay disconnected for 900s — exiting` and nothing follows. That build exits 1 and
+   Task Scheduler does not restart it — the 2026-11-27 incident. Install 1.15.1, or run the task
+   again and set `PRINT_BRIDGE_WATCHDOG_MINUTES=0` in `bridge.env` until you can.
 
 ### The websocket closed unexpectedly
 Search for `event=relay.ws.close` and take its `connection_id`. The matching `relay.ws.open` gives

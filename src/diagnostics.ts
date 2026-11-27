@@ -3,6 +3,7 @@ import { queue } from './queue.js';
 import { loadRegistry } from './registry.js';
 import { relayDiagnostics } from './relay.js';
 import { markTick, tickReport } from './ticks.js';
+import { noteResume, RESUME_GAP_MS } from './power.js';
 
 /**
  * Periodic proof that a long-running bridge is still healthy — and the numbers to explain it
@@ -77,6 +78,12 @@ class LagSampler {
     const lag = Math.max(0, now - this.expected);
     this.expected = now + this.sampleMs;
     markTick('diag.sampler', this.sampleMs, now);
+    if (lag >= RESUME_GAP_MS) {
+      // Not a blocked loop: no JavaScript runs for a minute without the machine being suspended.
+      // Kept out of the lag statistics so one night's sleep does not read as a 12-hour stall.
+      noteResume(lag);
+      return;
+    }
     this.max = Math.max(this.max, lag);
     this.samples.push(lag);
     if (this.samples.length > MAX_SAMPLES) this.samples.shift();
