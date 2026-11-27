@@ -200,6 +200,8 @@ environment variable beats both files, which is how CI overrides one without edi
 | `PRINT_BRIDGE_HOST` | `0.0.0.0` | `127.0.0.1` accepts only this machine |
 | `PRINT_BRIDGE_STATE_DIR` | per-OS | holds `printers.json`, the job spool and `relay.json` |
 | `PRINT_BRIDGE_TOKEN` | *(empty)* | require `Authorization: Bearer …` on every route but `/health` |
+| `PRINT_BRIDGE_ALLOWED_ORIGINS` | *(empty)* | extra browser origins allowed to call the bridge, comma-separated. `https://pos.hankha.la`, loopback pages and the bridge's own page are always allowed; any other `Origin` gets 403 `origin-not-allowed`. A lone `*` turns the check off |
+| `PRINT_BRIDGE_ALLOWED_PORTS` | *(empty)* | extra ports an ad-hoc `{ip, port}` target, `/probe` or `/scan` may use, e.g. `6101,9200-9201`. 9100-9109, 515 and 631 are always allowed, and a printer registered at that exact `ip:port` is never limited. Others get 400 `port-not-allowed` |
 | `PRINT_BRIDGE_TLS_CERT` / `_KEY` | *(empty)* | bring your own certificate to serve https |
 | `PRINT_BRIDGE_RELAY_URL` | `https://api.hankha.la` | the cloud API to take jobs from |
 | `PRINT_BRIDGE_RELAY_TRANSPORT` | `auto` | `auto` \| `ws` \| `poll` — see [Cloud jobs](#cloud-jobs) |
