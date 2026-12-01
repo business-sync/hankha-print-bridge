@@ -42,7 +42,17 @@ import {
   type UninstallScope,
 } from './service-actions.js';
 import { describeJob, isSafeJobId, queue, SpoolWriteError, type JobRecord } from './queue.js';
-import { defaultPrinter, findPrinter, loadRegistry, parseRegistry, registryPath, saveRegistry } from './registry.js';
+import {
+  defaultPrinter,
+  disabledAtAddress,
+  findPrinter,
+  loadRegistry,
+  parseRegistry,
+  registryPath,
+  resolveByAddress,
+  saveRegistry,
+} from './registry.js';
+import { corsAllowOrigin, isAllowedPrinterPort, originVerdict } from './origin-guard.js';
 import { loadState, stateDir, statePath } from './identity.js';
 import { enroll, isRelayRejected, isRelayRunning, relayStatus, startRelay, wakeRelay } from './relay.js';
 import { resolveSample, SAMPLE_DOCS, sampleFor, type SampleRequest } from './samples.js';
@@ -106,13 +116,30 @@ function isValidPort(v: unknown): v is number {
 }
 
 /**
- * Only ever dial RFC1918 space. CORS is `*` (the terminal's origin varies too much to pin
- * down), so without this any page a staff member happens to open could use the bridge to port
- * scan the public internet from inside the venue's network.
+ * Only ever dial RFC1918 space, so the bridge can never be used to reach the public internet
+ * from inside the venue's network.
  */
 function isDialableTarget(ip: unknown): ip is string {
   return typeof ip === 'string' && isPrivateIpv4(ip);
 }
+
+/**
+ * An address the caller names directly may be dialed only on a printer port, unless the operator
+ * registered a printer at exactly that `ip:port` (enabled or not — a disabled one is refused later
+ * with its own reason). Without this, the ad-hoc target was a raw TCP pipe to any port on any
+ * private host: a router's admin page, a NAS, another till's bridge.
+ */
+function isAllowedAdHocTarget(ip: string, port: number): boolean {
+  if (isAllowedPrinterPort(port)) return true;
+  const registry = loadRegistry();
+  return resolveByAddress(registry, ip, port) !== null || disabledAtAddress(registry, ip, port) !== null;
+}
+
+const PORT_NOT_ALLOWED = {
+  ok: false,
+  reason: 'port-not-allowed',
+  errors: ['that port is not a printer port; register the printer, or add the port to PRINT_BRIDGE_ALLOWED_PORTS'],
+} as const;
 
 type BodyOutcome = { ok: true; value: unknown } | { ok: false; reason: 'invalid-json' | 'body-too-large' };
 
@@ -158,12 +185,14 @@ function readJsonBody(req: IncomingMessage): Promise<BodyOutcome> {
   });
 }
 
-function withCors(res: ServerResponse): void {
-  // LAN-local and trusted by construction — the terminal's origin varies (localhost dev port,
-  // deployed PWA origin, or a kiosk wrapper), and this process only ever accepts connections a
-  // firewall already scoped to the venue's own network. `isDialableTarget` is what actually
-  // keeps the open CORS policy from mattering.
-  res.setHeader('Access-Control-Allow-Origin', '*');
+function withCors(req: IncomingMessage, res: ServerResponse): void {
+  // Granted only to the origins `origin-guard.ts` trusts (the deployed POS, loopback dev servers,
+  // our own page, PRINT_BRIDGE_ALLOWED_ORIGINS). A refused origin gets no CORS headers at all, and
+  // the handler then answers it 403 before any route runs.
+  const allowOrigin = corsAllowOrigin(req);
+  if (allowOrigin === null) return;
+  res.setHeader('Access-Control-Allow-Origin', allowOrigin);
+  if (allowOrigin !== '*') res.setHeader('Vary', 'Origin');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
   // `Authorization` is listed even when no token is configured. Omitting it makes the browser
   // fail the PREFLIGHT for any request that carries the header, and a failed preflight is
@@ -487,6 +516,10 @@ async function handleLegacyPrint(res: ServerResponse, body: unknown): Promise<vo
     answer(400, { ok: false, reason: 'invalid-body' });
     return;
   }
+  if (!printerId && !isAllowedAdHocTarget(raw.ip as string, raw.port as number)) {
+    answer(400, PORT_NOT_ALLOWED);
+    return;
+  }
 
   /*
    * An optional idempotency handle, and the one thing this route was missing.
@@ -603,6 +636,10 @@ async function handleSubmitJob(res: ServerResponse, body: unknown): Promise<void
     const parsed = targetFrom((raw.target as Record<string, unknown>)?.ip, (raw.target as Record<string, unknown>)?.port);
     if (!parsed) {
       answer(400, { ok: false, reason: 'invalid-body', errors: ['target must be { ip, port? } with a private IPv4 address'] });
+      return;
+    }
+    if (!isAllowedAdHocTarget(parsed.ip, parsed.port)) {
+      answer(400, PORT_NOT_ALLOWED);
       return;
     }
     target = parsed;
@@ -953,7 +990,7 @@ function accessLog(req: IncomingMessage, res: ServerResponse): void {
 
 export function createBridgeServer(): Server {
   const handler = (req: IncomingMessage, res: ServerResponse) => {
-    withCors(res);
+    withCors(req, res);
     accessLog(req, res);
 
     /*
@@ -1052,6 +1089,18 @@ export function createBridgeServer(): Server {
         sendJson(res, failure.status, { ok: false, reason: failure.reason });
         return;
       }
+    }
+    // A browser page from a foreign origin may not drive anything here, whatever the token says:
+    // it is answered before the token check, preflight included, so a cross-site page learns
+    // nothing and no print job is ever created for it. `/health` and the page stay open (no CORS
+    // grant, so a foreign page still cannot read them); `/enroll`, `/pairing*` and `/service*`
+    // keep their own, stricter loopback gates above.
+    if (!openToAnyone && !isServicePath && originVerdict(req) === 'refused') {
+      log.warn(`http: refused ${method} ${path} from origin ${String(req.headers.origin)}`, {
+        event: 'http.origin_refused', method, path, origin: req.headers.origin,
+      });
+      sendJson(res, 403, { ok: false, reason: 'origin-not-allowed' });
+      return;
     }
     if (!openToAnyone && method !== 'OPTIONS' && !isAuthorized(req)) {
       sendJson(res, 401, { ok: false, reason: 'unauthorized' });
@@ -1304,6 +1353,10 @@ export function createBridgeServer(): Server {
           sendJson(res, 400, { ok: false, reason: 'invalid-body' });
           return;
         }
+        if (!isAllowedAdHocTarget(record.ip, port)) {
+          sendJson(res, 400, PORT_NOT_ALLOWED);
+          return;
+        }
         sendJson(res, 200, { ok: true, ...(await tcpPing(record.ip, port, PROBE_TIMEOUT_MS)) });
         return;
       }
@@ -1312,6 +1365,11 @@ export function createBridgeServer(): Server {
         const port = record.port ?? DEFAULT_PRINTER_PORT;
         if (!isValidPort(port)) {
           sendJson(res, 400, { ok: false, reason: 'invalid-body' });
+          return;
+        }
+        // A sweep of the whole subnet on one port is a port scan; keep it to printer ports.
+        if (!isAllowedPrinterPort(port)) {
+          sendJson(res, 400, PORT_NOT_ALLOWED);
           return;
         }
         sendJson(res, 200, await runScan(port));
@@ -1422,6 +1480,10 @@ export function createBridgeServer(): Server {
         const port = record.port === undefined ? DEFAULT_PRINTER_PORT : record.port;
         if (!isValidPort(port)) {
           sendJson(res, 400, { ok: false, reason: 'invalid-body' });
+          return;
+        }
+        if (!isAllowedPrinterPort(port)) {
+          sendJson(res, 400, PORT_NOT_ALLOWED);
           return;
         }
         sendJson(res, 200, await discoverAll({ network: record.network !== false, port }));

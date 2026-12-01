@@ -68,6 +68,9 @@ before(async () => {
   process.env.PRINT_BRIDGE_STATE_DIR = stateDir;
   // Short, so a test that deliberately targets an unreachable address is not a 15-second wait.
   process.env.PRINT_BRIDGE_SEND_TIMEOUT_MS = '1000';
+  // Fake printers here listen on random free ports, not 9100. The ad-hoc port allowlist has its
+  // own tests (origin-guard.test.ts); these are about printing, so the list is opened.
+  process.env.PRINT_BRIDGE_ALLOWED_PORTS = '*';
   resetRegistryCache();
   bridge = createBridgeServer();
   baseUrl = `http://127.0.0.1:${await listen(bridge)}`;
@@ -77,6 +80,7 @@ after(() => {
   bridge.close();
   delete process.env.PRINT_BRIDGE_STATE_DIR;
   delete process.env.PRINT_BRIDGE_SEND_TIMEOUT_MS;
+  delete process.env.PRINT_BRIDGE_ALLOWED_PORTS;
   rmSync(stateDir, { recursive: true, force: true });
 });
 

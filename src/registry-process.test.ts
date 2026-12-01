@@ -85,6 +85,9 @@ async function startRig(): Promise<Rig> {
   writeFileSync(join(dir, 'printers.json'), JSON.stringify({ version: 1, printers: [] }));
   const child = spawn(process.execPath, ['--import', 'tsx', ENTRY], {
     env: {
+      // The fake printers listen on random free ports, not 9100: open the ad-hoc port allowlist
+      // (its own rules are covered by origin-guard.test.ts).
+      PRINT_BRIDGE_ALLOWED_PORTS: '*',
       ...process.env, PRINT_BRIDGE_PORT: String(mainPort), PRINT_BRIDGE_HOST: '127.0.0.1', PRINT_BRIDGE_STATE_DIR: dir,
       PRINT_BRIDGE_RELAY_URL: 'http://127.0.0.1:9', PRINT_BRIDGE_LOG_FORMAT: 'text', PRINT_BRIDGE_LOG_LEVEL: 'info',
       // A probe is an extra connection to the fake printer; these tests count connections.
