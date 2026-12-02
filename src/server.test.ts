@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import { localInterfaces } from './lan.js';
+import { type LogRecord, setLogSink } from './log.js';
 import { loadState, type RelayState, saveState } from './identity.js';
 import { resetRegistryCache } from './registry.js';
 import { INDEX_HTML } from './page.js';
@@ -67,6 +68,9 @@ before(async () => {
   process.env.PRINT_BRIDGE_STATE_DIR = stateDir;
   // Short, so a test that deliberately targets an unreachable address is not a 15-second wait.
   process.env.PRINT_BRIDGE_SEND_TIMEOUT_MS = '1000';
+  // Fake printers here listen on random free ports, not 9100. The ad-hoc port allowlist has its
+  // own tests (origin-guard.test.ts); these are about printing, so the list is opened.
+  process.env.PRINT_BRIDGE_ALLOWED_PORTS = '*';
   resetRegistryCache();
   bridge = createBridgeServer();
   baseUrl = `http://127.0.0.1:${await listen(bridge)}`;
@@ -76,6 +80,7 @@ after(() => {
   bridge.close();
   delete process.env.PRINT_BRIDGE_STATE_DIR;
   delete process.env.PRINT_BRIDGE_SEND_TIMEOUT_MS;
+  delete process.env.PRINT_BRIDGE_ALLOWED_PORTS;
   rmSync(stateDir, { recursive: true, force: true });
 });
 
@@ -1236,5 +1241,243 @@ describe('GET /pairing/handoff', () => {
     const { status, location } = await redirect();
     assert.equal(status, 302);
     assert.equal(location, '/');
+  });
+});
+
+/*
+ * The print routes answered the POS and logged nothing of their own, so a ticket the POS reported
+ * as failed could only be pieced together from queue lines — and one refused before it reached
+ * the queue left no trace at all.
+ */
+describe('print route logging', () => {
+  it('logs a refused /print with its reason', async () => {
+    const records: LogRecord[] = [];
+    const previous = process.env.PRINT_BRIDGE_LOG_LEVEL;
+    process.env.PRINT_BRIDGE_LOG_LEVEL = 'debug';
+    const restore = setLogSink((r) => records.push(r));
+    try {
+      const { status } = await post('/print', { ip: '192.168.1.2', port: 9100, payload_base64: '' });
+      assert.equal(status, 400);
+      const line = records.find((r) => r.event === 'print.rejected');
+      assert.equal(line?.fields.route, '/print');
+      assert.equal(line?.fields.reason, 'invalid-payload');
+      assert.equal(line?.fields.status, 400);
+    } finally {
+      restore();
+      if (previous === undefined) delete process.env.PRINT_BRIDGE_LOG_LEVEL;
+      else process.env.PRINT_BRIDGE_LOG_LEVEL = previous;
+    }
+  });
+
+  it('logs a failed /print with the job, printer and what the POS was told', async (t) => {
+    const lan = localInterfaces()[0];
+    if (!lan) return t.skip('no private LAN interface on this machine');
+    const probe = createTcpServer();
+    const port = await new Promise<number>((resolve) => probe.listen(0, '0.0.0.0', () => resolve((probe.address() as { port: number }).port)));
+    await new Promise<void>((r) => probe.close(() => r()));
+
+    const records: LogRecord[] = [];
+    const previous = process.env.PRINT_BRIDGE_LOG_LEVEL;
+    process.env.PRINT_BRIDGE_LOG_LEVEL = 'debug';
+    const restore = setLogSink((r) => records.push(r));
+    try {
+      const { status } = await post('/print', {
+        ip: lan.address, port, job_id: 'logged-ticket-1', payload_base64: Buffer.from('x').toString('base64'),
+      });
+      assert.equal(status, 502);
+      const line = records.find((r) => r.event === 'print.sync.result');
+      assert.equal(line?.level, 'warn');
+      assert.equal(line?.fields.job_id, 'logged-ticket-1');
+      assert.equal(line?.fields.printed_certainty, 'none');
+      assert.ok(Number(line?.fields.attempts) >= 1);
+      assert.equal(typeof line?.fields.duration_ms, 'number');
+      // The access log narrates the request at debug.
+      assert.ok(records.some((r) => r.event === 'http.request' && r.fields.path === '/print' && r.fields.status === 502));
+    } finally {
+      restore();
+      if (previous === undefined) delete process.env.PRINT_BRIDGE_LOG_LEVEL;
+      else process.env.PRINT_BRIDGE_LOG_LEVEL = previous;
+    }
+  });
+
+  it('reports diagnostics on /status', async () => {
+    const res = await fetch(`${baseUrl}/status`);
+    const json = (await res.json()) as { diagnostics?: { rss_mb?: number; relay_connected?: boolean } };
+    assert.equal(typeof json.diagnostics?.rss_mb, 'number');
+    assert.equal(typeof json.diagnostics?.relay_connected, 'boolean');
+  });
+});
+
+/**
+ * `POST /printers/:id/test` picks the slip by what the printer is FOR.
+ *
+ * A venue pressed Test on its pizza printer and got the customer sample — prices, a total, a
+ * barcode — and read it as the kitchen printer printing bills. The body `{ doc?, station? }` lets a
+ * terminal that knows the printer's slot say so; with no body the registry `role` decides, and an
+ * untagged printer keeps the receipt every earlier bridge printed.
+ */
+describe('POST /printers/:id/test', () => {
+  let previous: unknown;
+  let fake: TcpServer | undefined;
+  let received: Buffer[] = [];
+  let connections = 0;
+  let lanAddress: string | undefined;
+  let printerPort = 0;
+
+  /** The venue's shape: an untagged bills printer named as the main one, an untagged pizza printer, a bar. */
+  async function useRegistry(withMain: boolean): Promise<void> {
+    const saved = await put('/printers', {
+      printers: [
+        { id: 'bill', name: 'Bill', transport: 'network', address: lanAddress, port: printerPort },
+        { id: 'pizza', name: 'Pizza', transport: 'network', address: lanAddress, port: printerPort },
+        { id: 'bar', name: 'Bar', transport: 'network', address: lanAddress, port: printerPort, role: 'bar' },
+      ],
+      ...(withMain ? { default_receipt_printer: 'bill' } : {}),
+    });
+    assert.equal(saved.status, 200);
+  }
+
+  before(async () => {
+    previous = await (await fetch(`${baseUrl}/printers`)).json();
+    const lan = localInterfaces()[0];
+    if (!lan) return;
+    lanAddress = lan.address;
+    fake = createTcpServer((socket) => {
+      connections += 1;
+      socket.on('data', (chunk) => received.push(chunk));
+    });
+    printerPort = await new Promise<number>((resolve) => {
+      fake?.listen(0, '0.0.0.0', () => resolve((fake?.address() as { port: number }).port));
+    });
+    await useRegistry(true);
+  });
+
+  beforeEach(() => {
+    received = [];
+    connections = 0;
+  });
+
+  after(async () => {
+    fake?.close();
+    const restored = await put('/printers', previous);
+    assert.equal(restored.status, 200);
+  });
+
+  /** What reached the fake printer, as text — the slips are ASCII apart from ESC/POS commands. */
+  async function paper(): Promise<string> {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    return Buffer.concat(received).toString('latin1');
+  }
+
+  it('prints the customer sample on the main receipt printer when asked nothing', async (t) => {
+    if (!lanAddress) return t.skip('no private LAN interface on this machine');
+    const res = await fetch(`${baseUrl}/printers/bill/test`, { method: 'POST' });
+    const json = await res.json();
+    assert.equal(res.status, 200);
+    assert.deepEqual(json.sample, { doc: 'receipt', station: null });
+    assert.ok((await paper()).includes('TOTAL'));
+  });
+
+  /* The request the venue's 11:19 test page was: no body, an untagged pizza printer. */
+  it('prints a kitchen ticket on any other untagged printer when asked nothing', async (t) => {
+    if (!lanAddress) return t.skip('no private LAN interface on this machine');
+    const res = await fetch(`${baseUrl}/printers/pizza/test`, { method: 'POST' });
+    const json = await res.json();
+    assert.equal(res.status, 200);
+    assert.deepEqual(json.sample, { doc: 'kitchen', station: 'KITCHEN' });
+    const text = await paper();
+    assert.ok(text.includes('KITCHEN'));
+    assert.ok(!text.includes('TOTAL'), 'a kitchen printer\'s test page must carry no total');
+  });
+
+  it('keeps the customer sample on an untagged printer when no bills printer is named', async (t) => {
+    if (!lanAddress) return t.skip('no private LAN interface on this machine');
+    // Three receipt printers and no default: the bridge cannot tell which one prints bills.
+    await useRegistry(false);
+    try {
+      const res = await fetch(`${baseUrl}/printers/pizza/test`, { method: 'POST' });
+      const json = await res.json();
+      assert.equal(res.status, 200);
+      assert.deepEqual(json.sample, { doc: 'receipt', station: null });
+      assert.ok((await paper()).includes('TOTAL'));
+    } finally {
+      await useRegistry(true);
+    }
+  });
+
+  it('prints a kitchen ticket with the station banner when the terminal says kitchen', async (t) => {
+    if (!lanAddress) return t.skip('no private LAN interface on this machine');
+    const { status, json } = await post('/printers/pizza/test', { doc: 'kitchen', station: 'pizza' });
+    assert.equal(status, 200);
+    assert.equal(json.ok, true);
+    assert.deepEqual(json.sample, { doc: 'kitchen', station: 'PIZZA' });
+    const text = await paper();
+    assert.ok(text.includes('PIZZA'));
+    assert.ok(text.includes('2x Test item'));
+    assert.ok(!text.includes('TOTAL'), 'a kitchen test ticket must carry no total');
+  });
+
+  it('prints a BAR ticket on a printer tagged bar, with no body at all', async (t) => {
+    if (!lanAddress) return t.skip('no private LAN interface on this machine');
+    const res = await fetch(`${baseUrl}/printers/bar/test`, { method: 'POST' });
+    const json = await res.json();
+    assert.equal(res.status, 200);
+    assert.deepEqual(json.sample, { doc: 'kitchen', station: 'BAR' });
+    const text = await paper();
+    assert.ok(text.includes('BAR'));
+    assert.ok(!text.includes('TOTAL'));
+  });
+
+  it('refuses a doc it does not know instead of guessing a receipt', async () => {
+    const { status, json } = await post('/printers/pizza/test', { doc: 'bill' });
+    assert.equal(status, 400);
+    assert.equal(json.reason, 'invalid-body');
+    assert.match(json.errors[0], /doc must be one of receipt, kitchen/);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(connections, 0, 'a refused test must not reach the printer');
+  });
+
+  it('refuses a station that is not a short string', async () => {
+    const long = await post('/printers/pizza/test', { doc: 'kitchen', station: 'X'.repeat(25) });
+    assert.equal(long.status, 400);
+    const wrongType = await post('/printers/pizza/test', { station: 7 });
+    assert.equal(wrongType.status, 400);
+    const notAnObject = await post('/printers/pizza/test', ['kitchen']);
+    assert.equal(notAnObject.status, 400);
+  });
+
+  it('still answers 404 for a printer it does not have', async () => {
+    const { status, json } = await post('/printers/ghost/test', { doc: 'kitchen' });
+    assert.equal(status, 404);
+    assert.equal(json.reason, 'unknown-printer');
+  });
+
+  it('says in the venue log, at info, which slip came out', async (t) => {
+    if (!lanAddress) return t.skip('no private LAN interface on this machine');
+    const records: LogRecord[] = [];
+    const level = process.env.PRINT_BRIDGE_LOG_LEVEL;
+    process.env.PRINT_BRIDGE_LOG_LEVEL = 'info';
+    const restore = setLogSink((r) => records.push(r));
+    try {
+      const { status } = await post('/printers/pizza/test', { doc: 'kitchen', station: 'PIZZA' });
+      assert.equal(status, 200);
+      const line = records.find((r) => r.event === 'print.test.result');
+      assert.equal(line?.level, 'info');
+      assert.equal(line?.fields.doc, 'kitchen');
+      assert.equal(line?.fields.station, 'PIZZA');
+      assert.equal(line?.fields.printer_id, 'pizza');
+      assert.match(line?.msg ?? '', /test kitchen slip printed on pizza \(PIZZA\)/);
+    } finally {
+      restore();
+      if (level === undefined) delete process.env.PRINT_BRIDGE_LOG_LEVEL;
+      else process.env.PRINT_BRIDGE_LOG_LEVEL = level;
+    }
+  });
+
+  it('reports the role on /status so the dashboard can show it', async (t) => {
+    if (!lanAddress) return t.skip('no private LAN interface on this machine');
+    const json = (await (await fetch(`${baseUrl}/status`)).json()) as { printers: { id: string; role: string | null }[] };
+    assert.equal(json.printers.find((p) => p.id === 'bar')?.role, 'bar');
+    assert.equal(json.printers.find((p) => p.id === 'pizza')?.role, null);
   });
 });

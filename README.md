@@ -136,7 +136,13 @@ fetched afterwards from the routes that are guarded, so a bridge that wants a to
 sentence instead of a bare `401`.
 
 It is not a configuration screen. `printers.json` stays the source of truth; the one thing the
-page can do to a printer is send it the same test slip `--test-print` sends.
+page can do to a printer is send it the same test slip `--test-print` sends. Which slip that is
+follows what the printer is for: a printer tagged `kitchen` or `bar` prints a kitchen test ticket
+(station banner, quantities, no prices) and one tagged `receipt` the customer sample. An untagged
+printer prints the customer sample if it is the main receipt printer (`default_receipt_printer`,
+or the only receipt printer) and a kitchen ticket otherwise; with several receipt printers and
+none named, untagged stays the customer sample. The role is shown next to the transport in each
+row.
 
 ### The "This computer" card
 
@@ -194,12 +200,15 @@ environment variable beats both files, which is how CI overrides one without edi
 | `PRINT_BRIDGE_HOST` | `0.0.0.0` | `127.0.0.1` accepts only this machine |
 | `PRINT_BRIDGE_STATE_DIR` | per-OS | holds `printers.json`, the job spool and `relay.json` |
 | `PRINT_BRIDGE_TOKEN` | *(empty)* | require `Authorization: Bearer …` on every route but `/health` |
+| `PRINT_BRIDGE_ALLOWED_ORIGINS` | *(empty)* | extra browser origins allowed to call the bridge, comma-separated. `https://pos.hankha.la`, loopback pages and the bridge's own page are always allowed; any other `Origin` gets 403 `origin-not-allowed`. A lone `*` turns the check off |
+| `PRINT_BRIDGE_ALLOWED_PORTS` | *(empty)* | extra ports an ad-hoc `{ip, port}` target, `/probe` or `/scan` may use, e.g. `6101,9200-9201`. 9100-9109, 515 and 631 are always allowed, and a printer registered at that exact `ip:port` is never limited. Others get 400 `port-not-allowed` |
 | `PRINT_BRIDGE_TLS_CERT` / `_KEY` | *(empty)* | bring your own certificate to serve https |
 | `PRINT_BRIDGE_RELAY_URL` | `https://api.hankha.la` | the cloud API to take jobs from |
 | `PRINT_BRIDGE_RELAY_TRANSPORT` | `auto` | `auto` \| `ws` \| `poll` — see [Cloud jobs](#cloud-jobs) |
+| `PRINT_BRIDGE_WS_RETRY_MS` | `1800000` | how long the WebSocket stays off after the edge refuses it (a 404, or a handshake 401 while a heartbeat with the same token is accepted); work keeps flowing over the long-poll meanwhile |
 | `PRINT_BRIDGE_MAX_ATTEMPTS` | `3` | retries for a job that provably did not print |
 | `PRINT_BRIDGE_SEND_TIMEOUT_MS` | `15000` | how long one send may take |
-| `PRINT_BRIDGE_SYNC_TIMEOUT_MS` | `8000` | how long `POST /print` blocks — matches the POS's own timeout |
+| `PRINT_BRIDGE_SYNC_TIMEOUT_MS` | `8000` | how long `POST /print` blocks. Keep it under the POS's own 12 s timeout: the POS waits 4 s longer so it receives this bridge's printed-or-not verdict, and only then decides whether failing over is safe |
 | `PRINT_BRIDGE_LOG_FORMAT` | `text` | `json` gives one object per line, for a log aggregator |
 | `PRINT_BRIDGE_LOG_LEVEL` | `info` | `debug` \| `info` \| `warn` \| `error` |
 | `PRINT_BRIDGE_SERVICE_CONTROL` | `on` | `off` removes `/service/*` and the "This computer" card |
@@ -325,6 +334,7 @@ directory both installers already create. Read it with `GET /printers`, replace 
 ```bash
 hankha-print-bridge --list-printers
 hankha-print-bridge --test-print counter
+hankha-print-bridge --test-print pizza --doc kitchen --station PIZZA
 ```
 
 ```json
@@ -496,7 +506,17 @@ dialled, as it always was.
 - `GET /printers` / `PUT /printers` — read and replace the registry. A `PUT` that fails validation
   changes nothing and returns **every** problem at once, not just the first.
 - `POST /printers/:id/test` — print the same test slip `--test-print` prints. Its ruler line shows
-  whether `dots_per_line` matches the paper.
+  whether `dots_per_line` matches the paper. Optional body `{ doc?: "receipt" | "kitchen",
+  station? }` picks the slip: `kitchen` is a kitchen test ticket with `station` (upper-cased ASCII,
+  at most 20 characters kept) as its banner, `receipt` the customer sample with a price, a total, a
+  barcode and a QR. A `station` alone means `kitchen`. With no body the registry decides: `role`
+  `kitchen`/`bar` → kitchen ticket, `receipt` → customer sample; an untagged printer gets the
+  customer sample if it is the main receipt printer (`default_receipt_printer`, or the only receipt
+  printer) and a kitchen ticket if it is any other printer. With several receipt printers and none
+  named, untagged stays the customer sample, as before 1.14.8. An unknown `doc` or
+  a `station` longer than 24 characters is a `400 invalid-body`. The answer carries
+  `sample: { doc, station }`, and the result is logged at info as `print.test.result` with the
+  same `doc` and `station`. Label printers always get the test label.
 - `POST /printers/:id/identify` — send a status query and report the reply. Network only: a print
   spooler is one-way, so there is no channel to read an answer on, and this returns 501 for `usb`
   rather than pretending. Nothing calls it automatically.
@@ -599,19 +619,188 @@ because a running relay loop holds the previous token.
 `/api/v1/modules/print/bridge/socket` and falls back to the long-poll on
 `/api/v1/modules/print/bridge/work` — which is what the server offers today, so `auto` and `poll`
 behave identically until that endpoint ships. A server that answers the upgrade with an ordinary
-HTTP status is remembered as not supporting it and asked again only twice an hour. `ws` refuses to
-fall back, for testing a server that does have it.
+HTTP status is remembered as not supporting it and asked again only twice an hour. A `401` on the
+upgrade is checked before it is believed: the bridge sends one ordinary heartbeat with the same
+token, and only a `401` there means the token is dead. Anything else means something in front of
+the API refused the upgrade — logged once (`relay.ws.refused`) and handled like a missing endpoint:
+long-polling, with the websocket tried again in 30 minutes. `ws` refuses to fall back, for testing
+a server that does have it.
 
 The WebSocket contract, for whoever builds the server half: accept the upgrade with the same bearer
 token the other bridge routes take, then push the same `Work` JSON objects the long-poll returns.
 The bridge sends `{"type":"hello"}` on open and `{"type":"heartbeat"}` every 30 seconds, answers
 pings, and ignores frame types it does not know. **Results keep going back over HTTP** — reusing an
 endpoint that already exists is worth more than the round trip it saves, and it means a half-built
-server side cannot lose a print result.
+server side cannot lose a print result. A result the API cannot be reached for — a network error, a
+5xx, a 408 or a 429 — is sent again up to three more times over a few seconds (about 1 s, 2 s and
+4 s, jittered); a 2xx or 409 is final, any other 4xx is given up at once, and a report still
+retrying when the bridge is stopped is given up with a log line rather than lost silently.
 
 Cloud jobs go through the same queue as everything else, and the poll loop no longer waits for them
 to print: a printer taking four seconds to answer used to stop the bridge fetching *any* work for
 those four seconds.
+
+### The bridge cannot verify api.hankha.la (TLS trust)
+
+The bridge verifies `api.hankha.la` against the root certificates compiled into its binary, not
+the ones the operating system trusts. A relay attempt that fails with one of
+
+```
+UNABLE_TO_GET_ISSUER_CERT_LOCALLY   SELF_SIGNED_CERT_IN_CHAIN   CERT_UNTRUSTED
+UNABLE_TO_VERIFY_LEAF_SIGNATURE     DEPTH_ZERO_SELF_SIGNED_CERT
+```
+
+in `relay.last_error` has one of **two causes with opposite remedies**, and the code alone does
+not say which. 1.14.6 assumed the first for every such code; a Windows till with the second was
+sent looking for an antivirus that was not there. Since 1.14.7 the bridge reads the certificate
+back, asks `node:tls` in its own process for a second opinion, folds in what the explicit-roots
+retry found (below), and gives a verdict — `kind=` on the gated `relay.tls.untrusted` line and
+`relay.tls_trust` in `/health`, which the status page keys its advice on (`src/tls-trust.ts`):
+
+- **`kind=runtime`** — the certificate is the real one: issued by a public authority (Google
+  Trust Services, Let's Encrypt, DigiCert…), or `node:tls` here accepts the very chain `fetch`
+  refused, or `fetch` accepted it once handed the bundled roots explicitly. The fault is in this
+  bridge build's runtime and the fix is a newer bridge. **Do not tell a shop to exclude the bridge
+  from antivirus scanning or to add root certificates for this**: it fixes nothing and widens
+  trust. The status page says "This bridge version cannot verify Hankha's certificate" with the
+  runtime version; the Cloud relay card shows *Certificate: Valid (issued by …), refused by this
+  bridge build (bun 1.3.11)*.
+- **`kind=intercepted`** — the certificate presented is self-signed or issued by something that is
+  not a public authority (`O=Kaspersky, CN=Kaspersky Anti-Virus Personal Root Certificate`,
+  `CN=ESET SSL Filter CA`, a Zscaler or FortiGate root…), and nothing in the process accepts it.
+  A program on that PC terminates every TLS connection and re-signs it. The status page says
+  "Something on this computer is inspecting HTTPS" and names the issuer; the remedy is for
+  whoever manages that computer to stop that program inspecting the bridge's connection to
+  `api.hankha.la` — by process (`hankha-print-bridge.exe`; on macOS the `hankha-print-bridge`
+  binary) or by host — and restart the bridge. Only if that program must keep inspecting can its
+  root be handed to the bridge instead; see *Trusting an interceptor's root* below. That is an
+  administrator's decision, and the page does not suggest it.
+- **`kind=unverified`** — the certificate could not even be read back (nothing answered, or no
+  TLS on that port). Update the bridge; if the newest build still shows it, send `bridge.log`.
+
+The verdict is logged once per ten minutes, right after the retry line, from whichever relay
+call met it first — the websocket handshake, the poll, **the heartbeat, a job's result report or
+a scan result** (`origin=`). The last three matter: on the till that motivated this the websocket
+connected while every `fetch` was refused, and 1.14.6 classified neither, so the page showed
+"connected" with nothing to say about the heartbeats it was losing. The verdict now outlives a
+websocket that opens, and is cleared by the next relay request over HTTP that verifies.
+
+```
+WARN relay: the certificate api.hankha.la presented (issued by "C=US, O=Google Trust Services, CN=WE1") was refused by fetch (UNABLE_TO_GET_ISSUER_CERT_LOCALLY) — node:tls in this same process verifies the chain against the same bundled roots: the certificate is the real one and the fault is in this bridge build's runtime (bun 1.3.11), not in this computer or its network. Update the Print Bridge; do not change antivirus settings or add root certificates for this, and a new pairing code will not help {event=relay.tls.untrusted kind=runtime code=UNABLE_TO_GET_ISSUER_CERT_LOCALLY host=api.hankha.la origin=heartbeat runtime="bun 1.3.11" issuer="C=US, O=Google Trust Services, CN=WE1" subject=CN=hankha.la fingerprint_sha256=06:16:… authorized=true}
+WARN relay: the certificate api.hankha.la presented (issued by "O=Kaspersky, CN=Kaspersky Anti-Virus Personal Root Certificate") was refused by fetch (UNABLE_TO_GET_ISSUER_CERT_LOCALLY) — the certificate presented is issued by "O=Kaspersky, …", which is not a public certificate authority, and nothing in this process accepts it: a program on this computer (an antivirus or a proxy) is re-signing its HTTPS connections. Have whoever manages this computer stop that program inspecting the bridge's connection to api.hankha.la, then restart the bridge; a new pairing code will not help {event=relay.tls.untrusted kind=intercepted … authorized=false authorization_error=UNABLE_TO_GET_ISSUER_CERT_LOCALLY}
+```
+
+The issuer line comes from one extra connection opened without failing on verification, purely
+to read who signed the certificate and whether `node:tls` accepts it; nothing is sent over it,
+and every real request keeps verifying exactly as before.
+
+#### The runtime fault of 1.14.4–1.14.6: Bun's root-certificate race
+
+Every 1.14.x binary up to 1.14.6 was compiled on Bun 1.3.11, whose one-time root-certificate
+setup is not thread-safe ([oven-sh/bun #28612](https://github.com/oven-sh/bun/issues/28612),
+fixed by [#29426](https://github.com/oven-sh/bun/pull/29426) in **1.3.13**): the first TLS
+context created on each thread triggers the setup, the "done" flag is raised before the 144
+bundled roots are all parsed, and a second thread arriving in that window builds its trust store
+from a partial list — and keeps it for the life of the process. `fetch` lives on Bun's HTTP
+thread; `new WebSocket()` and `node:tls` live on the JavaScript thread.
+
+1.14.4 moved the relay's websocket from a hand-written client over `node:https` — which shares
+`fetch`'s HTTP-thread context, so one thread built the store — onto Bun's native client, so from
+that build on the first socket dial and the first heartbeat raced each other at start-up. On a
+Windows till the HTTP thread lost, and from the first second of 1.14.4 every `fetch` of every
+process — heartbeat, pairing announce, `/result`, scan result — failed with
+`UNABLE_TO_GET_ISSUER_CERT_LOCALLY` while the websocket, built from the complete list, connected
+in the same second. On macOS and Linux the bug is masked: Bun also loads `/etc/ssl/cert.pem`
+into every store, separately from the racing list, and that file carries GTS Root R4 too.
+Windows has no such file. The certificate was the real one throughout; so was Windows' own
+verdict on it.
+
+1.14.7 closes this three ways, each sufficient on its own:
+
+1. **`src/tls-warmup.ts`** calls `tls.getCACertificates()` first thing in `index.ts`, before any
+   connection: that runs the same setup to completion on the main thread, so every later thread
+   finds the list full. Logged at debug as `tls.warmup`.
+2. **The binary is compiled on Bun 1.3.14** (the newest 1.3.x; it has the fix, keeps `tls.ca`
+   additive, and predates 1.4's stricter TLS defaults). `scripts/package.mjs` refuses to compile
+   on anything older than 1.3.13; put the right Bun first on PATH
+   (`PATH="$HOME/.bun-1.3.14/bin:$PATH" bun run package`). The startup line says which runtime a
+   till actually runs: `app.starting … runtime="bun 1.3.14"`.
+3. **`src/relay-fetch.ts`** retries a relay request that failed on trust grounds once with the
+   runtime's own roots — the bundled list plus `NODE_EXTRA_CA_CERTS`, the exact set `fetch` was
+   meant to use — passed as `tls.ca`, which Bun 1.3.x *adds* to the default store. If that
+   verifies, the fact is logged once (`relay.tls.explicit_roots`, with the runtime version), every
+   later relay request carries the roots from the start, and the Cloud relay card shows *Trust
+   workaround: bundled roots passed explicitly since …*. If it does not, the original error is
+   thrown as before and the verdict says why. Nothing on the computer is changed and no root is
+   trusted that was not already.
+
+A `bridge.log` from such a till reads, in order: `relay.heartbeat.failed … UNABLE_TO_GET_ISSUER_CERT_LOCALLY`,
+`relay.tls.untrusted kind=runtime origin=heartbeat … authorized=true`, `relay.ws.open` — and on
+1.14.7, `relay.tls.explicit_roots` only if the warm-up and the runtime fix both somehow failed.
+`scripts/tls-probe/` holds a stand-alone probe that runs the same four TLS clients against public
+hosts, with a `race` mode that reproduces the start-up order; build it for a till that still
+shows a `runtime` verdict on a build that should not.
+
+Bun's native WebSocket client *does* verify certificates (since Bun 1.0.8); the probe's
+`untrusted-root.badssl.com` and `self-signed.badssl.com` checks show it failing the handshake
+for them. A `wss://` that connects is a verified connection, which is what made the websocket's
+success on that till evidence against interception rather than for a hole.
+
+#### Trusting an interceptor's root (administrators only, `kind=intercepted` only)
+
+The binary honours `NODE_EXTRA_CA_CERTS` for `fetch`, `node:https`, `node:tls` and its WebSocket
+alike, and a PEM file named there is trusted *in addition to* the bundled roots. It is the route
+for a venue whose inspecting program must stay on; it is the wrong route for a `runtime` verdict,
+where the certificate is already trusted and the bridge needs updating instead. The `issuer=` in
+the log line is the certificate to export.
+
+**Windows** (elevated PowerShell). `print-bridge.cmd` exports every `KEY=value` line of
+`bridge.env` into the bridge's environment before starting it, so this is a file edit and a
+restart:
+
+```powershell
+# The root the log named: its Subject is the issuer= in bridge.log.
+Get-ChildItem Cert:\LocalMachine\Root | Where-Object Subject -like '*Kaspersky*' | Format-List Subject, Thumbprint
+$cert = Get-Item Cert:\LocalMachine\Root\<THUMBPRINT>
+$pem = "-----BEGIN CERTIFICATE-----`n" + [Convert]::ToBase64String($cert.RawData, 'InsertLineBreaks') + "`n-----END CERTIFICATE-----"
+Set-Content -Path 'C:\ProgramData\Hankha\PrintBridge\interceptor-root.pem' -Value $pem -Encoding ascii
+# Add-Content, not Set-Content: a "serve other terminals" install already has lines here.
+Add-Content -Path 'C:\ProgramData\Hankha\PrintBridge\bridge.env' -Value 'NODE_EXTRA_CA_CERTS=C:\ProgramData\Hankha\PrintBridge\interceptor-root.pem' -Encoding ascii
+Stop-ScheduledTask -TaskName 'Hankha Print Bridge'
+Get-Process hankha-print-bridge -ErrorAction SilentlyContinue | Stop-Process -Force
+Start-ScheduledTask -TaskName 'Hankha Print Bridge'
+```
+
+⚠ `setup.exe` and `install.ps1` **rewrite `bridge.env`** — a plain install deletes it and a
+"serve other terminals" install replaces it — so that one line has to be added again after
+every upgrade. The `.pem` beside it is left alone.
+
+**macOS `.pkg`** (LaunchDaemon). Export the root from Keychain Access (File → Export Items,
+Privacy Enhanced Mail) or with `security find-certificate -c "<name>" -p
+/Library/Keychains/System.keychain`, keep it under `/usr/local/hankha/print-bridge/`, add the
+variable to the daemon's `EnvironmentVariables` and reload it:
+
+```bash
+sudo plutil -insert EnvironmentVariables.NODE_EXTRA_CA_CERTS -string /usr/local/hankha/print-bridge/interceptor-root.pem /Library/LaunchDaemons/la.hankha.print-bridge.plist
+sudo launchctl bootout system/la.hankha.print-bridge
+sudo launchctl bootstrap system /Library/LaunchDaemons/la.hankha.print-bridge.plist
+```
+
+A `.pkg` upgrade ships a fresh plist, so repeat this after one. For the **`.dmg`** the same
+key goes into `~/Library/LaunchAgents/la.hankha.print-bridge.plist` (no `sudo`, `gui/$(id -u)`
+in place of `system`); the app writes that file when it registers the agent, so edit it
+afterwards, and again after an uninstall-and-reinstall.
+
+#### Why the binary does not read the OS trust store
+
+Bun has `--use-system-ca`, and `bun build --compile-exec-argv=--use-system-ca` would bake it
+into the shipped binary. It is **not** compiled in. It would not have helped the race above —
+the OS roots load inside the same setup, which only widens the window — and in 1.3.x on Windows
+it reads only the ROOT store (CA and TrustedPeople came in 1.3.14, with an open report of the
+Disallowed store being imported too). That a root in the macOS keychain or the Windows store is
+then trusted has also never been shown from the build machine. `scripts/package.mjs` says why
+the flag is absent; `NODE_EXTRA_CA_CERTS` is the supported route for the one case that needs
+one.
 
 ### Reaching a USB or Bluetooth printer from a tablet
 
@@ -662,6 +851,18 @@ a URL pointing at `:3100` (the admin portal) or `:3101` (the POS itself) instead
 
 **"Your browser is blocking the Print Bridge"** — the POS is on `https` and the bridge address
 is not `localhost`. Install the bridge on the till itself; see the top of this file.
+
+**"This bridge version cannot verify Hankha's certificate"** — the certificate is the real one
+and this build's runtime refused it (`relay.tls.untrusted kind=runtime`; 1.14.4–1.14.6 on
+Windows, Bun's root-certificate race). Update the bridge. Nothing on the computer needs
+changing, and antivirus exclusions or added root certificates do not help — see
+[The bridge cannot verify api.hankha.la](#the-bridge-cannot-verify-apihankhala-tls-trust).
+
+**"Something on this computer is inspecting HTTPS"** — the certificate presented is signed by
+something that is not a public authority (`kind=intercepted`, the issuer is on the page and in
+the log): a program on that PC re-signs the bridge's connection to the cloud and the bridge
+rightly refuses the result. LAN printing still works. Whoever manages that computer stops the
+program inspecting `api.hankha.la` for the bridge — same section.
 
 **Printing works, discovery doesn't** — the bridge is older than v1.1 (no `/scan`). The POS
 shows an "update the Print Bridge" warning below v1.2.

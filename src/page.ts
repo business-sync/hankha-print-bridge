@@ -50,18 +50,20 @@
  * printer token in a URL query string. This makes that navigation impossible rather than unlikely.
  */
 import { I18N_CSS, I18N_SCRIPT } from './page-i18n.js';
+import { TLS_TRUST_CODES } from './tls-trust.js';
 import { SERVICE_CSS, SERVICE_HTML, SERVICE_SCRIPT } from './page-service.js';
 
 export const INDEX_CSP =
   "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; " +
   "img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'";
 
-/** The icon the installers ship, redrawn small enough to inline. Saves a request and a 404. */
+/** The hankha Print icon the installers ship (Mist tile, Ink Doorway mark), inlined: saves a request and a 404. */
 const FAVICON =
-  'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiNFQzZDMTgiLz48cGF0aCBkPSJNMjMgMTFoMTh2MTRIMjN6IiBmaWxsPSIjZmZmIi8+PHJlY3QgeD0iMTQiIHk9IjI1IiB3aWR0aD0iMzYiIGhlaWdodD0iMjAiIHJ4PSI1IiBmaWxsPSIjZmZmIi8+PHJlY3QgeD0iMjIiIHk9IjMwIiB3aWR0aD0iMjAiIGhlaWdodD0iNCIgcng9IjIiIGZpbGw9IiNERjU2MEIiLz48Y2lyY2xlIGN4PSI0MiIgY3k9IjM5IiByPSIyLjUiIGZpbGw9IiNERjU2MEIiLz48cGF0aCBkPSJNMjIgNTMuNWExNCAxNCAwIDAgMSAyMCAwIiBmaWxsPSJub25lIiBzdHJva2U9IiNmZmYiIHN0cm9rZS13aWR0aD0iNSIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+PGNpcmNsZSBjeD0iMzIiIGN5PSI1OCIgcj0iMy4yIiBmaWxsPSIjZmZmIi8+PC9zdmc+';
+  'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCIgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0Ij48cmVjdCB3aWR0aD0iNjQiIGhlaWdodD0iNjQiIHJ4PSIxNC4zMiIgZmlsbD0iI0Y0RjRGNCIvPjxyZWN0IHg9IjIiIHk9IjIiIHdpZHRoPSI2MCIgaGVpZ2h0PSI2MCIgcng9IjEyLjMyIiBmaWxsPSJub25lIiBzdHJva2U9IiNFNUU1RTUiIHN0cm9rZS13aWR0aD0iNCIvPjxwYXRoIGZpbGw9IiMxNDE0MTQiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDExLjUyIDEwLjc1KSBzY2FsZSgwLjE2MDAwKSIgZD0iTTM2LDIwIEg3OCBBMTYgMTYgMCAwIDEgOTQsMzYgVjc2IEE4IDggMCAwIDAgMTAyLDg0IEgxNTQgQTggOCAwIDAgMCAxNjIsNzYgVjM2IEExNiAxNiAwIDAgMSAxNzgsMjAgSDIyMCBBMTYgMTYgMCAwIDEgMjM2LDM2IFYyMjAgQTE2IDE2IDAgMCAxIDIyMCwyMzYgSDE3OCBBMTYgMTYgMCAwIDEgMTYyLDIyMCBWMTYyIEEzNCAzNCAwIDAgMCA5NCwxNjIgVjIyMCBBMTYgMTYgMCAwIDEgNzgsMjM2IEgzNiBBMTYgMTYgMCAwIDEgMjAsMjIwIFYzNiBBMTYgMTYgMCAwIDEgMzYsMjBaIi8+PC9zdmc+';
 
 /*
- * Palette sampled from the installer's own app icon (#F88229 → #DF560B), so the page and the thing
+ * Palette first sampled from the old installer icon (#F88229 → #DF560B); the icon is now the hankha
+ * Print tile, and the accent stays the brand orange family. Originally chosen so the page and the thing
  * in the Applications folder are recognisably one product.
  *
  * Both schemes are defined in full rather than as a dark-mode patch: a till screen is as often a
@@ -1058,7 +1060,12 @@ ${I18N_SCRIPT}
 
     var where = h('td', 'mono');
     where.textContent = at;
-    where.appendChild(h('span', 'detail', status.transport + ' · ' + status.type + ' · ' + status.language));
+    /* The role tag decides which test slip this row prints (a kitchen ticket for kitchen/bar, the
+       customer sample for receipt; untagged goes by whether it is the bills printer), so it
+       belongs next to the hardware facts. */
+    var role = status.role || (record && record.role) || '';
+    where.appendChild(h('span', 'detail', status.transport + ' · ' + status.type + ' · ' + status.language
+      + (role ? ' · ' + role : '')));
     tr.appendChild(where);
 
     var state = h('td');
@@ -1370,6 +1377,16 @@ ${I18N_SCRIPT}
    */
   var pairForce = false;
 
+  /*
+   * The OpenSSL codes behind "the server's certificate is signed by a root this bridge does not
+   * have" — what an antivirus or proxy doing HTTPS inspection on this computer produces, and the
+   * one disconnected state that neither waiting nor a new code can fix. Interpolated from the
+   * relay's own list (tls-trust.ts) at build time, so the page and the log can never disagree
+   * about which errors this is. Matched against last_error, which the relay writes in the form
+   * "fetch failed (UNABLE_TO_GET_ISSUER_CERT_LOCALLY)".
+   */
+  var TLS_TRUST_RE = /${TLS_TRUST_CODES.join('|')}/;
+
   function renderRelay(relay) {
     /* last_ok_at renders as "12s ago", so this one has to redraw as the clock moves. */
     if (!changed('relay', [relay, ago(relay && relay.last_ok_at)])) return;
@@ -1384,6 +1401,16 @@ ${I18N_SCRIPT}
       rows.push([t('relayChannel'), relay.transport || t('relayNotEstablished')]);
       rows.push([t('relayLastContact'), ago(relay.last_ok_at)]);
       if (relay.last_error) rows.push([t('relayLastError'), relay.last_error]);
+      /* The verdict outlives last_error on purpose: the socket can be up while fetch is refused. */
+      if (relay.tls_trust) {
+        var tt = relay.tls_trust;
+        rows.push([t('relayCertificate'), t(
+          tt.kind === 'intercepted' ? 'relayTlsIntercepted' : tt.kind === 'runtime' ? 'relayTlsRuntime' : 'relayTlsUnverified',
+          { issuer: tt.issuer || '?', runtime: tt.runtime || '?' })]);
+      }
+      if (relay.explicit_roots_since) {
+        rows.push([t('relayRootsWorkaround'), t('relayRootsWorkaroundOn', { ago: ago(relay.explicit_roots_since) })]);
+      }
     }
 
     for (var i = 0; i < rows.length; i++) {
@@ -1423,12 +1450,30 @@ ${I18N_SCRIPT}
      * which one this is must never leave the operator with no way out; only the wording moves.
      */
     var rejected = pairForce && /token rejected|revoked|re-?enroll/i.test(relay.last_error || '');
+    /*
+     * A third cause, with advice that is neither of the above — and two faces of its own. A
+     * certificate the bridge refused neither clears by waiting nor is cured by a fresh code. The
+     * relay's verdict (tls_trust, from tls-trust.ts) says whether a program on THIS computer is
+     * re-signing HTTPS, or whether the bridge's own runtime refused a valid public certificate —
+     * opposite advice, and 1.14.6 gave the first for both. Until the verdict arrives (one peek
+     * connection after the first failure) the code alone makes it "unverified". Rejected wins if
+     * both somehow match: the server having an opinion about the token means the connection got
+     * through.
+     */
+    var trust = relay.tls_trust || null;
+    var tlsKind = trust ? trust.kind : (TLS_TRUST_RE.test(relay.last_error || '') ? 'unverified' : null);
+    var intercepted = pairForce && !rejected && tlsKind === 'intercepted';
+    var runtimeFault = pairForce && !rejected && (tlsKind === 'runtime' || tlsKind === 'unverified');
     var why = relay.last_error ? ' (' + relay.last_error + ')' : '';
+    var tlsVars = { why: why, issuer: trust && trust.issuer ? trust.issuer : '?', runtime: trust && trust.runtime ? trust.runtime : '?' };
 
     $('pair-submit').textContent = t(pairForce ? 'repair' : 'connect');
     $('pair-lead').textContent = !pairForce
       ? t('pairLeadNew')
-      : t(rejected ? 'pairLeadRejected' : 'pairLeadDropped', { why: why });
+      : t(rejected ? 'pairLeadRejected'
+          : intercepted ? 'pairLeadTlsIntercepted'
+          : runtimeFault ? (tlsKind === 'runtime' ? 'pairLeadTlsRuntime' : 'pairLeadTlsUnverified')
+          : 'pairLeadDropped', tlsVars);
 
     /*
      * The removal step is not tidiness. One computer holds one bridge row per organisation, so
@@ -1442,6 +1487,16 @@ ${I18N_SCRIPT}
     if (rejected) {
       steps.appendChild(h('li', null, t('pairStepRemove')));
       steps.appendChild(h('li', null, t('pairStepNewCode')));
+    } else if (intercepted) {
+      /* The code field and the Re-pair button below stay exactly as they are: a control that
+         cannot help here is still better than a page with no way out, should the verdict ever be
+         wrong. Nothing here tells a shop to exclude the bridge from scanning or to add a root
+         certificate: that is the computer's administrator's call, and the README has it. */
+      steps.appendChild(h('li', null, t('pairStepTlsStop')));
+      steps.appendChild(h('li', null, t('pairStepTlsSupport')));
+    } else if (runtimeFault) {
+      steps.appendChild(h('li', null, t('pairStepTlsUpdate')));
+      steps.appendChild(h('li', null, t('pairStepTlsSupport')));
     } else {
       steps.appendChild(h('li', null, t('pairStepAdd')));
       steps.appendChild(h('li', null, t('pairStepCode')));
@@ -1926,7 +1981,7 @@ ${I18N_SCRIPT}
   var psPrinters = null;
 
   /*
-   * Which of the five screens to show.
+   * Which screen to show.
    *
    * The distinction that matters is the last two: a bridge whose token the SERVER rejected will
    * never recover by waiting and needs a person, while one that simply cannot reach the network
@@ -1943,13 +1998,39 @@ ${I18N_SCRIPT}
     if (state.phase === 'offline') return 'offline';
     /* Idle with a credential is the ordinary healthy bridge: nothing to pair, show diagnostics. */
     if (state.has_credential) {
-      return state.relay && state.relay.connected ? 'hidden' : 'removed';
+      if (state.relay && state.relay.connected) return 'hidden';
+      /*
+       * Not connected, with a credential on disk, used to mean one thing: somebody removed this
+       * computer from the shop. A certificate the relay refused is the other way to land here,
+       * and "get a new code" is exactly the wrong advice for it — whether a program on this
+       * computer is re-signing HTTPS or the bridge's own runtime refused a valid certificate, no
+       * code changes that. Same verdict as the relay card.
+       */
+      var trust = state.relay && state.relay.tls_trust;
+      var kind = trust ? trust.kind : (state.relay && TLS_TRUST_RE.test(state.relay.last_error || '') ? 'unverified' : null);
+      if (kind === 'intercepted') return 'intercepted';
+      if (kind === 'runtime') return 'runtime';
+      if (kind === 'unverified') return 'unverified';
+      return 'removed';
     }
     return 'waiting';
   }
 
   function psShow(id, on) {
     $(id).hidden = !on;
+  }
+
+  /*
+   * The code for pairing over the shop network (M9). /pairing includes it only for a loopback
+   * caller, only while that feature is switched on in lan.json, and only while this computer would
+   * accept a pairing at all, so its mere presence is the whole condition.
+   */
+  function psLanCode(state) {
+    if (state && state.lan && state.lan.code) {
+      $('ps-lanlabel').textContent = psText('lanCode');
+      $('ps-lancode').textContent = state.lan.code;
+      psShow('ps-lanwrap', true);
+    }
   }
 
   function psRender() {
@@ -1976,6 +2057,7 @@ ${I18N_SCRIPT}
 
     psShow('ps-qr', false);
     psShow('ps-codewrap', false);
+    psShow('ps-lanwrap', false);
     psShow('ps-meta', false);
     psShow('ps-here', false);
     psShow('ps-or', false);
@@ -2017,6 +2099,7 @@ ${I18N_SCRIPT}
       $('ps-metatext').textContent =
         state.phase === 'requesting' ? psText('requesting') : psText('waiting');
       psShow('ps-meta', true);
+      psLanCode(state);
       return;
     }
 
@@ -2047,6 +2130,24 @@ ${I18N_SCRIPT}
       sub.textContent = psText('offlineSub');
       /* Printing over the LAN is unaffected by the relay being unreachable, so the printer
          count is the useful half of this screen rather than a decoration on it. */
+      psFacts();
+      /* No internet is exactly when pairing over the shop network is wanted, so the offline
+         screen shows its code too (only present when lan.json turns that on). */
+      psLanCode(state);
+      return;
+    }
+
+    if (screen === 'intercepted' || screen === 'runtime' || screen === 'unverified') {
+      icon.textContent = '\u26a0';
+      icon.className = 'ps-icon warn';
+      psShow('ps-icon', true);
+      var trust = (state.relay && state.relay.tls_trust) || {};
+      var tlsVars = { issuer: trust.issuer || '?', runtime: trust.runtime || '?' };
+      lead.textContent = t('ps.' + screen + 'Lead', tlsVars);
+      sub.textContent = t('ps.' + screen + 'Sub', tlsVars);
+      /* No "get a new code" button: a fresh code is redeemed over the same refused connection
+         and fails the same way. Details still opens the relay card, which keeps its Re-pair box.
+         The LAN half keeps printing, so the printer count is the useful line here too. */
       psFacts();
       return;
     }
@@ -2159,15 +2260,7 @@ export const INDEX_HTML = `<!doctype html>
 
   <header class="top">
     <div class="brand">
-      <svg viewBox="0 0 64 64" aria-hidden="true">
-        <rect width="64" height="64" rx="14" fill="#EC6C18"/>
-        <path d="M23 11h18v14H23z" fill="#fff"/>
-        <rect x="14" y="25" width="36" height="20" rx="5" fill="#fff"/>
-        <rect x="22" y="30" width="20" height="4" rx="2" fill="#DF560B"/>
-        <circle cx="42" cy="39" r="2.5" fill="#DF560B"/>
-        <path d="M22 53.5a14 14 0 0 1 20 0" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round"/>
-        <circle cx="32" cy="58" r="3.2" fill="#fff"/>
-      </svg>
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14.32" fill="#F4F4F4"/><rect x="2" y="2" width="60" height="60" rx="12.32" fill="none" stroke="#E5E5E5" stroke-width="4"/><path fill="#141414" transform="translate(11.52 10.75) scale(0.16000)" d="M36,20 H78 A16 16 0 0 1 94,36 V76 A8 8 0 0 0 102,84 H154 A8 8 0 0 0 162,76 V36 A16 16 0 0 1 178,20 H220 A16 16 0 0 1 236,36 V220 A16 16 0 0 1 220,236 H178 A16 16 0 0 1 162,220 V162 A34 34 0 0 0 94,162 V220 A16 16 0 0 1 78,236 H36 A16 16 0 0 1 20,220 V36 A16 16 0 0 1 36,20Z"/></svg>
       <div>
         <h1 class="title">Hankha Print Bridge</h1>
         <div class="sub" id="sub"></div>
@@ -2253,6 +2346,10 @@ export const INDEX_HTML = `<!doctype html>
     <div class="ps-codewrap" id="ps-codewrap" hidden>
       <span class="ps-codelabel" id="ps-codelabel"></span>
       <span class="ps-code" id="ps-code"></span>
+    </div>
+    <div class="ps-codewrap" id="ps-lanwrap" hidden>
+      <span class="ps-codelabel" id="ps-lanlabel"></span>
+      <span class="ps-code" id="ps-lancode"></span>
     </div>
     <p class="ps-sub" id="ps-sub"></p>
     <p class="ps-meta" id="ps-meta" hidden><span class="dot dot-warn ps-dot"></span><span id="ps-metatext"></span></p>

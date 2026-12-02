@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import type { PrintOutcome } from './lan.js';
+import { type LogRecord, setLogSink } from './log.js';
 import { PrintQueue, type JobRecord } from './queue.js';
 import type { PrinterRecord } from './registry.js';
 
@@ -23,10 +24,16 @@ after(() => {
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
 });
 
-function printer(id: string): PrinterRecord {
+/*
+ * One address per id. Lanes are keyed by address (M5: two registry ids at one address must not
+ * interleave), so the tests that need two printers working at once give them two addresses — which
+ * is what two printers are.
+ */
+function printer(id: string, address?: string): PrinterRecord {
+  const last = 50 + ([...id].reduce((sum, ch) => sum + ch.charCodeAt(0), 0) % 150);
   return {
     id, name: id, transport: 'network', type: 'receipt', language: 'escpos',
-    enabled: true, address: '192.168.1.50', port: 9100, dots_per_line: 576,
+    enabled: true, address: address ?? `192.168.1.${last}`, port: 9100, dots_per_line: 576,
   };
 }
 
@@ -267,6 +274,57 @@ describe('a caller waiting on the answer (retry window)', () => {
     }).settled;
     await queue.submit({ source: 'relay', printer: printer('kitchen'), payload }).settled;
     assert.deepEqual(seen, [2000, undefined]);
+  });
+});
+
+describe('a caller waiting on the answer (connect window)', () => {
+  it("cuts a late attempt's connect limit to what is left of the window, and passes the stagger", async () => {
+    const seen: { connectTimeoutMs?: number; connectStaggerMs?: number }[] = [];
+    let release: () => void = () => {};
+    const queue = new PrintQueue({
+      dir: scratch(),
+      send: async (_printer, _bytes, _timeoutMs, options) => {
+        seen.push({ ...options });
+        // The first job holds the lane, so the second starts late.
+        if (seen.length === 1) await new Promise<void>((r) => (release = r));
+        return ok();
+      },
+    });
+
+    const first = queue.submit({ source: 'relay', printer: printer('kitchen'), payload });
+    const second = queue.submit({
+      source: 'local', printer: printer('kitchen'), payload, persistent: false,
+      connect_window_ms: 1000, connect_stagger_ms: 300,
+    });
+    assert.equal(queue.isBusy('kitchen'), true);
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    release();
+    await Promise.all([first.settled, second.settled]);
+
+    assert.deepEqual(seen[0], {});
+    const limit = seen[1]?.connectTimeoutMs ?? 0;
+    assert.ok(limit >= 250 && limit <= 450, `limit ${limit}`);
+    assert.equal(seen[1]?.connectStaggerMs, 300);
+    assert.equal(queue.isBusy('kitchen'), false);
+  });
+
+  it('never gives an attempt less than the minimum connect, even past the window', async () => {
+    const seen: (number | undefined)[] = [];
+    const queue = new PrintQueue({
+      dir: scratch(),
+      send: async (_printer, _bytes, _timeoutMs, options) => {
+        seen.push(options?.connectTimeoutMs);
+        return ok();
+      },
+    });
+    const job = queue.submit({ source: 'local', printer: printer('kitchen'), payload, persistent: false });
+    await job.settled;
+    // A window that already ended.
+    const late = queue.submit({ source: 'local', printer: printer('kitchen'), payload, persistent: false, connect_window_ms: 1 });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await late.settled;
+    assert.equal(seen[0], undefined);
+    assert.ok((seen[1] ?? 0) >= 250);
   });
 });
 
@@ -737,5 +795,30 @@ describe('idempotency for the synchronous /print path', () => {
     assert.equal(again.deduplicated, true);
     await again.settled;
     assert.equal(sends, after);
+  });
+});
+
+describe('queue logging', () => {
+  it('says where a job came from and how long it took end to end', async () => {
+    const records: LogRecord[] = [];
+    const previous = process.env.PRINT_BRIDGE_LOG_LEVEL;
+    process.env.PRINT_BRIDGE_LOG_LEVEL = 'debug';
+    const restore = setLogSink((r) => records.push(r));
+    try {
+      const queue = new PrintQueue({ dir: scratch(), send: async () => ok() });
+      await queue.submit({ job_id: 'logged-1', source: 'relay', printer: printer('kitchen', '192.168.1.50'), payload }).settled;
+      const submit = records.find((r) => r.event === 'queue.submit');
+      const attempt = records.find((r) => r.event === 'queue.attempt');
+      const done = records.find((r) => r.event === 'queue.done');
+      assert.equal(submit?.fields.source, 'relay');
+      assert.equal(submit?.fields.address, '192.168.1.50:9100');
+      assert.equal(attempt?.fields.attempt, 1);
+      assert.equal(done?.fields.source, 'relay');
+      assert.equal(typeof done?.fields.total_ms, 'number');
+    } finally {
+      restore();
+      if (previous === undefined) delete process.env.PRINT_BRIDGE_LOG_LEVEL;
+      else process.env.PRINT_BRIDGE_LOG_LEVEL = previous;
+    }
   });
 });

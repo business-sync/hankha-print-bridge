@@ -117,11 +117,56 @@ function step(label) {
   console.log(`\n\u2500\u2500 ${label}`);
 }
 
+/**
+ * The oldest Bun whose root-certificate setup is thread-safe (oven-sh/bun #28612, fixed by
+ * #29426). Below it, the first `fetch` and the first `new WebSocket()` of a process race to
+ * initialise the bundled root list, and on a Windows till the loser verified nothing for the life
+ * of the process: v1.14.4 to v1.14.6, built on 1.3.11, failed every heartbeat and result report
+ * with UNABLE_TO_GET_ISSUER_CERT_LOCALLY while the websocket connected. `src/tls-warmup.ts`
+ * closes the window from the bridge's side too, but a binary built on a racy runtime is still a
+ * binary that can be wrong for a whole process, so the build refuses one.
+ */
+const MIN_BUN = '1.3.13';
+
+function bunVersion() {
+  const res = spawnSync('bun', ['--version'], { encoding: 'utf8' });
+  if (res.status !== 0) throw new Error(`bun --version failed:\n${res.stderr}`);
+  return res.stdout.trim();
+}
+
+function olderThan(a, b) {
+  const pa = a.split('.').map(Number);
+  const pb = b.split('.').map(Number);
+  for (let i = 0; i < 3; i += 1) {
+    if ((pa[i] ?? 0) !== (pb[i] ?? 0)) return (pa[i] ?? 0) < (pb[i] ?? 0);
+  }
+  return false;
+}
+
+function assertBunVersion() {
+  const version = bunVersion();
+  if (olderThan(version, MIN_BUN)) {
+    throw new Error(
+      `bun ${version} is on PATH, but the bridge must be compiled with bun ${MIN_BUN} or newer: ` +
+        'older runtimes race on root-certificate setup (oven-sh/bun #28612) and a shipped binary ' +
+        'can then refuse every HTTPS request for the life of the process. Put a newer bun first ' +
+        'on PATH (e.g. PATH="$HOME/.bun-1.3.14/bin:$PATH") and run again.'
+    );
+  }
+  console.log(`bun ${version} (minimum ${MIN_BUN})`);
+}
+
 /** `bun build --compile` for one target triple. */
 function compile(target, outfile) {
+  assertBunVersion();
   const flags = [
     'build',
     '--compile',
+    // A compiled Bun binary loads `.env` from whatever directory it is started in, by default.
+    // An installed bridge takes its settings from the plist or `bridge.env` only (see
+    // `src/env.ts`), so one started from a folder that happens to hold a `.env` — a dev checkout,
+    // someone's Downloads — must not quietly pick up a different host, log level or relay URL.
+    '--no-compile-autoload-dotenv',
     '--minify',
     ...DEFINE_VERSION,
     '--target',
@@ -137,13 +182,22 @@ function compile(target, outfile) {
   // Deliberately NOT --windows-hide-console either: under the scheduled task the bridge runs
   // as SYSTEM in session 0 where nothing is visible anyway, and keeping the console means
   // double-clicking the exe is a usable way to see why it won't start.
+  //
+  // And deliberately no `--compile-exec-argv=--use-system-ca` (Bun 1.3.x) yet. It would let a
+  // venue PC whose antivirus re-signs HTTPS reach the cloud with no configuration at all, and
+  // it was evaluated for 1.14.x: the flag compiles in, api.hankha.la still verifies with it and
+  // NODE_EXTRA_CA_CERTS still works beside it — but that a root in the macOS keychain or the
+  // Windows certificate store is then trusted could not be shown from the build machine. Until
+  // it is, the supported route is NODE_EXTRA_CA_CERTS; "HTTPS inspection / corporate proxy" in
+  // the README records what was tested and the two runs that would settle it.
   if (target.startsWith('bun-windows') && process.platform === 'win32') {
     flags.push(
       '--windows-title=Hankha Print Bridge',
       '--windows-publisher=Hankha',
       '--windows-description=Lets the POS terminal print to network printers',
       `--windows-version=${VERSION}.0`,
-      '--windows-copyright=Hankha'
+      '--windows-copyright=Hankha',
+      `--windows-icon=${join(INSTALLER, 'windows/app-icon.ico')}`
     );
   }
   run('bun', flags);
@@ -303,6 +357,7 @@ if (buildMac) {
   mkdirSync(join(stage, 'Library/LaunchDaemons'), { recursive: true });
   cpSync(macBinary, join(target, 'hankha-print-bridge'));
   cpSync(join(INSTALLER, 'macos/uninstall.sh'), join(target, 'uninstall.sh'));
+  cpSync(join(INSTALLER, 'macos/lan-api.sh'), join(target, 'lan-api.sh'));
   cpSync(
     join(INSTALLER, `macos/${IDENTIFIER}.plist`),
     join(stage, `Library/LaunchDaemons/${IDENTIFIER}.plist`)
@@ -476,10 +531,18 @@ if (buildWin) {
 // RELEASE_NOTES.md is the same trap from the other direction: `release.mjs` assembles it in here
 // AFTER the verification step, so the run after any previous one sums it, and the strays check
 // then rejects a build that is otherwise perfect. It has bitten every second release.
+//
+// Only THIS version's release files, and only regular files. The folder is also where people park
+// things by hand — a superseded build in a subfolder, a diagnostic zip from a venue — and summing
+// "whatever is present" crashed on the subfolder (EISDIR, 1.15.1) and would have listed the zip as a
+// release file, which `release.mjs`'s strays check then rejects.
 const GENERATED = new Set(['SHA256SUMS.txt', 'RELEASE_NOTES.md']);
-const artifacts = readdirSync(OUT_DIR)
-  .filter((f) => !GENERATED.has(f) && !f.startsWith('.'))
+const artifacts = readdirSync(OUT_DIR, { withFileTypes: true })
+  .filter((e) => e.isFile() && !GENERATED.has(e.name) && e.name.startsWith(`hankha-print-bridge-${VERSION}-`))
+  .map((e) => e.name)
   .sort();
+const leftovers = readdirSync(OUT_DIR).filter((f) => !GENERATED.has(f) && !f.startsWith('.') && !artifacts.includes(f));
+if (leftovers.length > 0) warn(`Not part of ${VERSION}, left alone and not checksummed: ${leftovers.join(', ')}`);
 writeFileSync(
   join(OUT_DIR, 'SHA256SUMS.txt'),
   artifacts.map((f) => `${sha256(join(OUT_DIR, f))}  ${f}\n`).join('')

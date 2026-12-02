@@ -1,4 +1,5 @@
 import { timingSafeEqual } from 'node:crypto';
+import { bridgeHealth, type BridgeHealth } from './bridge-health.js';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { createServer as createTlsServer } from 'node:https';
 import { readFileSync } from 'node:fs';
@@ -13,14 +14,16 @@ import {
 } from './lan.js';
 import { discoverAll, transportAvailability } from './discovery.js';
 import { isValidEnrollCode, normalizeEnrollCode } from './enroll-code.js';
-import { prepare, targetFrom, type JobRequest } from './jobs.js';
+import { logFallbackDropped, parseFallback, prepare, targetFrom, type FallbackSpec, type JobRequest } from './jobs.js';
 import { log } from './log.js';
+import { collectSnapshot } from './diagnostics.js';
 import { INDEX_CSP, INDEX_HTML } from './page.js';
 import {
   beginAction,
   consumeConfirmToken,
   currentAction,
   endAction,
+  gatePairingRequest,
   gateServiceRequest,
   issueConfirmToken,
 } from './service-control.js';
@@ -38,11 +41,22 @@ import {
   type ActionOutcome,
   type UninstallScope,
 } from './service-actions.js';
-import { describeJob, isSafeJobId, queue } from './queue.js';
-import { findPrinter, loadRegistry, parseRegistry, registryPath, saveRegistry } from './registry.js';
+import { describeJob, isSafeJobId, queue, SpoolWriteError, targetAddress, type JobRecord } from './queue.js';
+import {
+  defaultPrinter,
+  disabledAtAddress,
+  findPrinter,
+  loadRegistry,
+  parseRegistry,
+  registryPath,
+  resolveByAddress,
+  saveRegistry,
+} from './registry.js';
+import { corsAllowOrigin, isAllowedPrinterPort, originVerdict } from './origin-guard.js';
 import { loadState, stateDir, statePath } from './identity.js';
 import { enroll, isRelayRejected, isRelayRunning, relayStatus, startRelay, wakeRelay } from './relay.js';
-import { sampleLabel, sampleReceipt } from './samples.js';
+import { resolveSample, SAMPLE_DOCS, sampleFor, type SampleRequest } from './samples.js';
+import { activeLanPairing } from './lan-pair.js';
 import { pairingHandoffTarget, pairingSnapshot, restartPairing } from './pairing.js';
 import { qrSvg } from './qr.js';
 import { printerStatuses } from './status.js';
@@ -65,22 +79,28 @@ const IDENTIFY_TIMEOUT_MS = 1500;
  */
 const SYNC_PRINT_TIMEOUT_MS = Number(process.env.PRINT_BRIDGE_SYNC_TIMEOUT_MS) || 8000;
 /**
- * Each connect attempt inside that wait, and the window retries may start in.
+ * How the wait is spent on a network printer.
  *
- * A printer that has sat idle sometimes ignores the first connection — every retransmitted SYN
- * on that socket included, for as long as it is held open — while a NEW connection a second
- * later is accepted in a millisecond. One attempt with the general 5 s connect limit therefore
- * lost the ticket: relay jobs, which retry, printed on their second try every time, and kitchen
- * tickets from the POS, which did not, were simply gone unless someone pressed Retry.
+ * A printer that has sat idle for a few minutes can take several seconds to answer again. A venue
+ * on 1.14.3 lost kitchen and pizza tickets this way all evening: each attempt was cut at 2 s, two
+ * fitted in a 5 s retry window, and the route gave up at 4.8 s of the POS's 8 s — while the
+ * printer took the very next ticket in a millisecond. Relay jobs to the same printers, which
+ * retry for longer, connected on their second try after exactly 3020 ms: Windows' first SYN
+ * retransmit, which a 2 s attempt never lives to see.
  *
- * So the wait is spent on short attempts instead of one long one: two worst-case 2 s connects
- * with a backoff between them, and more when the failures come back fast. The window ends one
- * connect plus a margin before the deadline, so the last attempt is over before the POS stops
- * listening — a send cut off mid-connect would be reported as `unknown` and withhold its retry.
- * Only `printed_certainty: 'none'` is ever retried, so this cannot print anything twice.
+ * So connects are STAGGERED instead (`sendToPrinter`): a fresh connection every second, the
+ * earlier ones left open for their own retransmits, the first one accepted takes the ticket. They
+ * run until one connect window before the deadline less a margin, so a send is never cut off
+ * mid-connect and reported as `unknown`, which would withhold the POS's retry. Nothing is written
+ * until one socket is accepted, so this cannot print anything twice.
+ *
+ * The retry window still applies to the other transports (a busy USB queue), and to a network
+ * send that failed fast enough to leave room for another.
  */
-const SYNC_CONNECT_TIMEOUT_MS = Math.min(2000, Math.floor(SYNC_PRINT_TIMEOUT_MS / 3));
-const SYNC_RETRY_WINDOW_MS = Math.max(0, SYNC_PRINT_TIMEOUT_MS - SYNC_CONNECT_TIMEOUT_MS - 1000);
+const SYNC_MARGIN_MS = 1000;
+const SYNC_CONNECT_WINDOW_MS = Math.max(250, SYNC_PRINT_TIMEOUT_MS - SYNC_MARGIN_MS);
+const SYNC_CONNECT_STAGGER_MS = 1000;
+const SYNC_RETRY_WINDOW_MS = Math.max(0, SYNC_PRINT_TIMEOUT_MS - 2000 - SYNC_MARGIN_MS);
 /**
  * How long `POST /printers/:id/test` waits.
  *
@@ -96,13 +116,46 @@ function isValidPort(v: unknown): v is number {
 }
 
 /**
- * Only ever dial RFC1918 space. CORS is `*` (the terminal's origin varies too much to pin
- * down), so without this any page a staff member happens to open could use the bridge to port
- * scan the public internet from inside the venue's network.
+ * Only ever dial RFC1918 space, so the bridge can never be used to reach the public internet
+ * from inside the venue's network.
  */
 function isDialableTarget(ip: unknown): ip is string {
   return typeof ip === 'string' && isPrivateIpv4(ip);
 }
+
+/**
+ * An address the caller names directly may be dialed only on a printer port, unless the operator
+ * registered a printer at exactly that `ip:port` (enabled or not — a disabled one is refused later
+ * with its own reason). Without this, the ad-hoc target was a raw TCP pipe to any port on any
+ * private host: a router's admin page, a NAS, another till's bridge.
+ */
+function isAllowedAdHocTarget(ip: string, port: number): boolean {
+  if (isAllowedPrinterPort(port)) return true;
+  const registry = loadRegistry();
+  return resolveByAddress(registry, ip, port) !== null || disabledAtAddress(registry, ip, port) !== null;
+}
+
+/**
+ * A backup the caller names by address is an ad-hoc dial exactly like the primary, so it gets the
+ * same printer-port rule (`isAllowedAdHocTarget`). One that fails is dropped with a log line, like
+ * every other unusable backup: the primary is still worth printing on. Backups named by
+ * `printer_id` come from the operator's registry and are not limited by it.
+ */
+function permitFallbackTargets(entries: FallbackSpec[], where: string): FallbackSpec[] {
+  return entries.filter((spec) => {
+    if ('printer_id' in spec) return true;
+    const port = spec.port ?? DEFAULT_PRINTER_PORT;
+    if (isAllowedAdHocTarget(spec.ip, port)) return true;
+    logFallbackDropped(where, spec, `port ${port} is not a printer port`);
+    return false;
+  });
+}
+
+const PORT_NOT_ALLOWED = {
+  ok: false,
+  reason: 'port-not-allowed',
+  errors: ['that port is not a printer port; register the printer, or add the port to PRINT_BRIDGE_ALLOWED_PORTS'],
+} as const;
 
 type BodyOutcome = { ok: true; value: unknown } | { ok: false; reason: 'invalid-json' | 'body-too-large' };
 
@@ -136,20 +189,26 @@ function readJsonBody(req: IncomingMessage): Promise<BodyOutcome> {
       }
       try {
         finish({ ok: true, value: JSON.parse(raw) });
-      } catch {
+      } catch (err) {
+        log.warn(`request body is not valid JSON (${size} bytes)`, { event: 'http.bad_body', bytes: size, err });
         finish({ ok: false, reason: 'invalid-json' });
       }
     });
-    req.on('error', () => finish({ ok: false, reason: 'invalid-json' }));
+    req.on('error', (err) => {
+      log.warn('request body could not be read', { event: 'http.body_error', err });
+      finish({ ok: false, reason: 'invalid-json' });
+    });
   });
 }
 
-function withCors(res: ServerResponse): void {
-  // LAN-local and trusted by construction — the terminal's origin varies (localhost dev port,
-  // deployed PWA origin, or a kiosk wrapper), and this process only ever accepts connections a
-  // firewall already scoped to the venue's own network. `isDialableTarget` is what actually
-  // keeps the open CORS policy from mattering.
-  res.setHeader('Access-Control-Allow-Origin', '*');
+function withCors(req: IncomingMessage, res: ServerResponse): void {
+  // Granted only to the origins `origin-guard.ts` trusts (the deployed POS, loopback dev servers,
+  // our own page, PRINT_BRIDGE_ALLOWED_ORIGINS). A refused origin gets no CORS headers at all, and
+  // the handler then answers it 403 before any route runs.
+  const allowOrigin = corsAllowOrigin(req);
+  if (allowOrigin === null) return;
+  res.setHeader('Access-Control-Allow-Origin', allowOrigin);
+  if (allowOrigin !== '*') res.setHeader('Vary', 'Origin');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
   // `Authorization` is listed even when no token is configured. Omitting it makes the browser
   // fail the PREFLIGHT for any request that carries the header, and a failed preflight is
@@ -244,7 +303,7 @@ function isLoopbackRequest(req: IncomingMessage): boolean {
 function runRoute(res: ServerResponse, body: () => Promise<void>): void {
   void body().catch((err: unknown) => {
     const detail = err instanceof Error ? err.message : String(err);
-    log.error(`request failed: ${detail}`, { event: 'request.failed' });
+    log.error(`request failed: ${detail}`, { event: 'request.failed', err, expected: false });
     if (res.headersSent) {
       res.end();
       return;
@@ -383,15 +442,99 @@ async function handleEnroll(res: ServerResponse, record: Record<string, unknown>
     // The API answers every enrolment failure identically on purpose. Pass its sentence straight
     // through rather than inventing a more specific one this side cannot actually justify.
     const message = err instanceof Error ? err.message : 'Enrollment failed.';
-    log.warn(`enrolment from the local page failed: ${message}`, { event: 'relay.enroll_failed' });
+    log.warn(`enrolment from the local page failed: ${message}`, { event: 'relay.enroll_failed', err });
     sendJson(res, 502, { ok: false, reason: 'enroll-failed', message });
   }
 }
 
+/** What a print route knows about its job by the time it answers. Filled in as it goes. */
+interface PrintAnswerContext {
+  job_id?: string;
+  printer_id?: string;
+  job?: JobRecord;
+  /** Test prints only: which sample went out (`receipt` / `kitchen` / `label`) and its banner. */
+  doc?: string;
+  station?: string;
+}
+
+/**
+ * `sendJson`, plus one line saying how a print request ended.
+ *
+ * These routes answered the POS and logged nothing of their own, so a ticket the POS reported as
+ * failed could only be matched up through the queue's lines — and a request refused before it
+ * reached the queue (a bad body, an unknown printer) left no trace at all.
+ *
+ * Successes are debug: the queue already logs every print, and a busy venue does not need two
+ * lines per ticket. Refusals are info, failures warn.
+ */
+function printResponder(res: ServerResponse, route: string, ctx: PrintAnswerContext) {
+  const startedAt = Date.now();
+  return (status: number, payload: Record<string, unknown>): void => {
+    const job = ctx.job;
+    const fields = {
+      route, status,
+      job_id: job?.job_id ?? ctx.job_id,
+      printer_id: job?.printer.id ?? ctx.printer_id,
+      attempts: job?.attempts,
+      reason: payload.reason,
+      printed_certainty: payload.printed_certainty,
+      deduplicated: payload.deduplicated,
+      doc: ctx.doc,
+      station: ctx.station,
+      duration_ms: Date.now() - startedAt,
+    };
+    if (status >= 400 && status < 500) {
+      log.info(`print: ${route} refused (${String(payload.reason)})`, {
+        event: 'print.rejected', ...fields, errors: payload.errors,
+      });
+    } else if (status >= 500) {
+      log.warn(`print: ${route} failed — ${String(payload.reason)}${fields.job_id ? ` (job ${fields.job_id})` : ''}`, {
+        event: route === '/printers/:id/test' ? 'print.test.result' : 'print.sync.result', ...fields,
+      });
+    } else if (route === '/printers/:id/test') {
+      /*
+       * Info, not debug, for a test print that came out. Someone pressed a button and is holding
+       * the paper; the venue log is how support later tells WHICH slip that was. Without it a
+       * test page reads as a bare 980-byte job — which is how a kitchen printer's test slip was
+       * once mistaken for a misrouted customer receipt.
+       */
+      log.info(`print: test ${fields.doc ?? ''} slip printed on ${fields.printer_id}${fields.station ? ` (${fields.station})` : ''}`, {
+        event: 'print.test.result', ...fields,
+      });
+    } else {
+      log.debug(`print: ${route} answered ${status}`, { event: 'print.sync.result', ...fields });
+    }
+    sendJson(res, status, payload);
+  };
+}
+
+/**
+ * The failover fields of a `/print` answer (KITCHEN_FAILOVER_CONTRACT.md §4.1). Empty for a job
+ * that had no backup, so such an answer is byte-for-byte what it was before failover existed.
+ */
+function failoverAnswer(job: JobRecord | undefined): Record<string, unknown> {
+  if (!job) return {};
+  const result = job.result;
+  const several = (job.targets?.length ?? 0) >= 2;
+  if (!several && result?.failed_over === undefined) return {};
+  const printedOn = job.printed_on ?? result?.printed_on;
+  const used = job.printer_id_used ?? result?.printer_id_used;
+  const address = printedOn && several ? targetAddress(job.printer) : undefined;
+  return {
+    ...(printedOn ? { printed_on: printedOn } : {}),
+    ...(used ? { printer_id_used: used } : {}),
+    ...(address ? { target_used: address } : {}),
+    failed_over: job.failed_over ?? result?.failed_over ?? false,
+    ...(job.attempt_log ? { attempt_log: job.attempt_log } : {}),
+  };
+}
+
 async function handleLegacyPrint(res: ServerResponse, body: unknown): Promise<void> {
+  const ctx: PrintAnswerContext = {};
+  const answer = printResponder(res, '/print', ctx);
   const raw = (body ?? {}) as Record<string, unknown>;
   if (typeof raw.payload_base64 !== 'string') {
-    sendJson(res, 400, { ok: false, reason: 'invalid-body' });
+    answer(400, { ok: false, reason: 'invalid-body' });
     return;
   }
 
@@ -407,7 +550,11 @@ async function handleLegacyPrint(res: ServerResponse, body: unknown): Promise<vo
    */
   const printerId = typeof raw.printer_id === 'string' ? raw.printer_id.trim() : '';
   if (!printerId && (!isDialableTarget(raw.ip) || !isValidPort(raw.port))) {
-    sendJson(res, 400, { ok: false, reason: 'invalid-body' });
+    answer(400, { ok: false, reason: 'invalid-body' });
+    return;
+  }
+  if (!printerId && !isAllowedAdHocTarget(raw.ip as string, raw.port as number)) {
+    answer(400, PORT_NOT_ALLOWED);
     return;
   }
 
@@ -426,32 +573,54 @@ async function handleLegacyPrint(res: ServerResponse, body: unknown): Promise<vo
    * a client typo is a plain 400 instead of a 500.
    */
   const jobId = typeof raw.job_id === 'string' ? raw.job_id.trim() : '';
+  if (jobId) ctx.job_id = jobId;
   if (jobId && !isSafeJobId(jobId)) {
-    sendJson(res, 400, { ok: false, reason: 'invalid-job-id' });
+    answer(400, { ok: false, reason: 'invalid-job-id' });
     return;
   }
 
+  // Backup printers (KITCHEN_FAILOVER_CONTRACT.md §4.1). A malformed field is a 400; an entry that
+  // is well-formed but unusable is dropped inside `prepare` with a log line.
+  const fallback = parseFallback(raw.fallback);
+  if (!fallback.ok) {
+    answer(400, { ok: false, reason: 'invalid-body', errors: [fallback.error] });
+    return;
+  }
+
+  const fallbackEntries = permitFallbackTargets(fallback.entries, '/print');
   const prepared = prepare(
     printerId
-      ? { printer_id: printerId, payload_base64: raw.payload_base64 }
-      : { target: { ip: raw.ip as string, port: raw.port as number }, payload_base64: raw.payload_base64 }
+      ? { printer_id: printerId, payload_base64: raw.payload_base64, fallback: fallbackEntries }
+      : { target: { ip: raw.ip as string, port: raw.port as number }, payload_base64: raw.payload_base64, fallback: fallbackEntries }
   );
   if (!prepared.ok) {
-    sendJson(res, prepared.status === 413 ? 413 : 400, { ok: false, reason: prepared.reason, errors: prepared.errors });
+    answer(prepared.status === 413 ? 413 : 400, { ok: false, reason: prepared.reason, errors: prepared.errors });
     return;
   }
 
   // Not persisted, and retried only while this caller is still waiting: it holds a socket open
   // and owns the retry policy beyond that. Spooling it would mean a job the client already gave
   // up on printing later anyway.
+  ctx.printer_id = prepared.printer.id;
   const submission = queue().submit({
     ...(jobId ? { job_id: jobId } : {}),
     source: 'local', printer: prepared.printer, payload: prepared.payload,
     persistent: false,
     retryable: SYNC_RETRY_WINDOW_MS > 0,
     retry_window_ms: SYNC_RETRY_WINDOW_MS,
-    connect_timeout_ms: SYNC_CONNECT_TIMEOUT_MS,
+    connect_window_ms: SYNC_CONNECT_WINDOW_MS,
+    connect_stagger_ms: SYNC_CONNECT_STAGGER_MS,
+    /*
+     * With a backup the primary gets ONE attempt (contract §4.1), and the connect window is
+     * shared between the targets (`sendOptionsFor`): a primary that refuses hands the backup
+     * nearly all 7 s, one that never answers is cut at ~3.5 s and the backup gets the rest. The
+     * retry window then only applies to the backup.
+     */
+    ...(prepared.fallbacks.length > 0
+      ? { fallbacks: prepared.fallbacks.map((f) => ({ printer: f.printer, payload: f.payload })), quick_try: 1 }
+      : {}),
   });
+  ctx.job = submission.job;
 
   // A replay: this id has printed (or provably failed) before. Answer with the FIRST outcome and
   // print nothing. Returning the recorded result rather than a fresh `{ok:true}` matters — a
@@ -459,14 +628,15 @@ async function handleLegacyPrint(res: ServerResponse, body: unknown): Promise<vo
   if (submission.deduplicated && submission.job.result) {
     const prior = submission.job.result;
     if (prior.ok) {
-      sendJson(res, 200, { ok: true, deduplicated: true });
+      answer(200, { ok: true, deduplicated: true, ...failoverAnswer(submission.job) });
     } else {
-      sendJson(res, 502, {
+      answer(502, {
         ok: false,
         reason: prior.reason === 'connect-timeout' ? 'timeout' : prior.reason,
         printed_certainty: prior.printed_certainty,
         detail: prior.detail,
         deduplicated: true,
+        ...failoverAnswer(submission.job),
       });
     }
     return;
@@ -484,34 +654,38 @@ async function handleLegacyPrint(res: ServerResponse, body: unknown): Promise<vo
     // Cancel tells us whether it ever started. That is the difference between an honest "nothing
     // printed" and a claim that could hand the customer a second receipt on the client's retry.
     const neverStarted = queue().cancel(submission.job.job_id);
-    sendJson(res, 502, {
+    answer(502, {
       ok: false,
       reason: 'timeout',
       printed_certainty: neverStarted ? 'none' : 'unknown',
       detail: neverStarted
         ? `the printer queue did not reach this job within ${SYNC_PRINT_TIMEOUT_MS}ms`
         : `the job was still printing after ${SYNC_PRINT_TIMEOUT_MS}ms`,
+      ...failoverAnswer(submission.job),
     });
     return;
   }
 
   if (outcome.result?.ok) {
-    sendJson(res, 200, { ok: true });
+    answer(200, { ok: true, ...failoverAnswer(outcome) });
     return;
   }
 
   // `timeout` is kept as an alias for the connect case so terminals older than 1.3 keep
   // reading the reason they were written against; the richer classification is additive.
-  sendJson(res, 502, {
+  answer(502, {
     ok: false,
     reason: outcome.result?.reason === 'connect-timeout' ? 'timeout' : outcome.result?.reason,
     printed_certainty: outcome.result?.printed_certainty,
     detail: outcome.result?.detail,
+    ...failoverAnswer(outcome),
   });
 }
 
 async function handleSubmitJob(res: ServerResponse, body: unknown): Promise<void> {
   const raw = (body ?? {}) as Record<string, unknown>;
+  const ctx: PrintAnswerContext = { job_id: typeof raw.job_id === 'string' ? raw.job_id : undefined };
+  const answer = printResponder(res, '/jobs', ctx);
 
   // `target` accepts the same `{ip, port}` the legacy route takes, so a client can move to /jobs
   // without also having to learn the registry.
@@ -519,7 +693,11 @@ async function handleSubmitJob(res: ServerResponse, body: unknown): Promise<void
   if (raw.target !== undefined) {
     const parsed = targetFrom((raw.target as Record<string, unknown>)?.ip, (raw.target as Record<string, unknown>)?.port);
     if (!parsed) {
-      sendJson(res, 400, { ok: false, reason: 'invalid-body', errors: ['target must be { ip, port? } with a private IPv4 address'] });
+      answer(400, { ok: false, reason: 'invalid-body', errors: ['target must be { ip, port? } with a private IPv4 address'] });
+      return;
+    }
+    if (!isAllowedAdHocTarget(parsed.ip, parsed.port)) {
+      answer(400, PORT_NOT_ALLOWED);
       return;
     }
     target = parsed;
@@ -528,7 +706,7 @@ async function handleSubmitJob(res: ServerResponse, body: unknown): Promise<void
   // Checked here so the caller gets a plain 400 naming the field, rather than the queue's throw.
   // The id ends up as a spool filename, which is why it is constrained at all.
   if (typeof raw.job_id === 'string' && raw.job_id.trim() && !isSafeJobId(raw.job_id.trim())) {
-    sendJson(res, 400, {
+    answer(400, {
       ok: false,
       reason: 'invalid-body',
       errors: ['job_id may contain only letters, digits, dot, dash and underscore, and cannot start with a dot'],
@@ -536,7 +714,14 @@ async function handleSubmitJob(res: ServerResponse, body: unknown): Promise<void
     return;
   }
 
+  const fallback = parseFallback(raw.fallback);
+  if (!fallback.ok) {
+    answer(400, { ok: false, reason: 'invalid-body', errors: [fallback.error] });
+    return;
+  }
+
   const request: JobRequest = {
+    fallback: permitFallbackTargets(fallback.entries, '/jobs'),
     job_id: typeof raw.job_id === 'string' ? raw.job_id : undefined,
     printer_id: typeof raw.printer_id === 'string' ? raw.printer_id : undefined,
     target,
@@ -549,18 +734,42 @@ async function handleSubmitJob(res: ServerResponse, body: unknown): Promise<void
 
   const prepared = prepare(request);
   if (!prepared.ok) {
-    sendJson(res, prepared.status, { ok: false, reason: prepared.reason, errors: prepared.errors });
+    answer(prepared.status, { ok: false, reason: prepared.reason, errors: prepared.errors });
     return;
   }
 
-  const submission = queue().submit({
-    job_id: prepared.job_id,
-    source: 'local',
-    printer: prepared.printer,
-    payload: prepared.payload,
-    copies: prepared.copies,
-    ttl_s: prepared.ttl_s,
-  });
+  let submission: ReturnType<ReturnType<typeof queue>['submit']>;
+  try {
+    submission = queue().submit({
+      job_id: prepared.job_id,
+      source: 'local',
+      printer: prepared.printer,
+      payload: prepared.payload,
+      copies: prepared.copies,
+      ttl_s: prepared.ttl_s,
+      ...(prepared.fallbacks.length > 0
+        ? { fallbacks: prepared.fallbacks.map((f) => ({ printer: f.printer, payload: f.payload })) }
+        : {}),
+      // 202 below means "this will survive a crash". If the spool cannot be written, say so
+      // rather than accept a job that a restart would silently lose.
+      requireDurable: true,
+    });
+  } catch (err) {
+    if (err instanceof SpoolWriteError) {
+      // Nothing was queued and nothing was sent, so the caller keeps the job and may retry.
+      log.error(`jobs: refused ${prepared.job_id ?? 'a job'} — the spool is not writable (${err.message})`, {
+        event: 'jobs.spool_unwritable', job_id: prepared.job_id, err,
+      });
+      answer(507, {
+        ok: false,
+        reason: 'spool-write-failed',
+        printed_certainty: 'none',
+        detail: 'this computer could not store the job (disk full or read-only?)',
+      });
+      return;
+    }
+    throw err;
+  }
 
   // 202: accepted, not printed. A caller that needs the outcome polls `GET /jobs/:id`, or uses the
   // synchronous `/print` route instead.
@@ -571,19 +780,68 @@ async function handleSubmitJob(res: ServerResponse, body: unknown): Promise<void
   });
 }
 
-async function handleTestPrint(res: ServerResponse, printerId: string): Promise<void> {
-  const printer = findPrinter(loadRegistry(), printerId);
+/** Longest `station` a test print accepts. The banner keeps 20 characters of it; this only bounds junk. */
+const TEST_STATION_MAX = 24;
+
+/**
+ * The optional body of `POST /printers/:id/test`: `{ doc?: 'receipt' | 'kitchen', station? }`.
+ *
+ * Optional end to end: the bridge dashboard and every POS before this sends no body, and gets the
+ * slip `resolveSample` infers from the registry (role, else bills printer vs any other). A POS
+ * that knows the printer is bound to a kitchen station says so, which also names the station on
+ * the banner. Anything malformed is a 400 rather than a guess — a typo in `doc` printing a
+ * receipt is the bug this exists to remove.
+ */
+export function parseTestPrintBody(value: unknown): { request: SampleRequest; errors: string[] } {
+  if (value === undefined || value === null) return { request: {}, errors: [] };
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    return { request: {}, errors: ['body must be a JSON object'] };
+  }
+  const raw = value as Record<string, unknown>;
+  const errors: string[] = [];
+  const request: SampleRequest = {};
+  if (raw.doc !== undefined && raw.doc !== null) {
+    if (typeof raw.doc === 'string' && (SAMPLE_DOCS as readonly string[]).includes(raw.doc)) {
+      request.doc = raw.doc as SampleRequest['doc'];
+    } else {
+      errors.push(`doc must be one of ${SAMPLE_DOCS.join(', ')}`);
+    }
+  }
+  if (raw.station !== undefined && raw.station !== null) {
+    if (typeof raw.station === 'string' && raw.station.length <= TEST_STATION_MAX) {
+      request.station = raw.station;
+    } else {
+      errors.push(`station must be a string of at most ${TEST_STATION_MAX} characters`);
+    }
+  }
+  return { request, errors };
+}
+
+async function handleTestPrint(res: ServerResponse, printerId: string, body: unknown): Promise<void> {
+  const ctx: PrintAnswerContext = { printer_id: printerId };
+  const answer = printResponder(res, '/printers/:id/test', ctx);
+  const parsed = parseTestPrintBody(body);
+  if (parsed.errors.length > 0) {
+    answer(400, { ok: false, reason: 'invalid-body', errors: parsed.errors });
+    return;
+  }
+  const registry = loadRegistry();
+  const printer = findPrinter(registry, printerId);
   if (!printer) {
-    sendJson(res, 404, { ok: false, reason: 'unknown-printer' });
+    answer(404, { ok: false, reason: 'unknown-printer' });
     return;
   }
 
-  const document = printer.type === 'label' ? sampleLabel(printer) : sampleReceipt(printer);
+  const context = { mainReceiptPrinterId: defaultPrinter(registry, 'receipt')?.id ?? null };
+  const chosen = resolveSample(printer, parsed.request, context);
+  ctx.doc = chosen.doc;
+  if (chosen.station) ctx.station = chosen.station;
+  const document = sampleFor(printer, parsed.request, context);
   let payload: Buffer;
   try {
     payload = render(document, printer);
   } catch (err) {
-    sendJson(res, 422, {
+    answer(422, {
       ok: false,
       reason: 'render-failed',
       errors: err instanceof Error && 'errors' in err ? (err as { errors: string[] }).errors : [String(err)],
@@ -602,6 +860,7 @@ async function handleTestPrint(res: ServerResponse, printerId: string): Promise<
    * cancels afterwards so the answer about whether anything printed is an honest one.
    */
   const submission = queue().submit({ source: 'local', printer, payload, ttl_s: TEST_PRINT_TIMEOUT_MS / 1000 });
+  ctx.job = submission.job;
   let timer: NodeJS.Timeout | undefined;
   const deadline = new Promise<'timeout'>((resolve) => {
     timer = setTimeout(() => resolve('timeout'), TEST_PRINT_TIMEOUT_MS);
@@ -612,7 +871,7 @@ async function handleTestPrint(res: ServerResponse, printerId: string): Promise<
 
   if (outcome === 'timeout') {
     const neverStarted = queue().cancel(submission.job.job_id);
-    sendJson(res, 502, {
+    answer(502, {
       ok: false,
       reason: 'timeout',
       job: describeJob(queue().get(submission.job.job_id) ?? submission.job),
@@ -624,7 +883,8 @@ async function handleTestPrint(res: ServerResponse, printerId: string): Promise<
     return;
   }
 
-  sendJson(res, outcome.result?.ok ? 200 : 502, { ok: outcome.result?.ok === true, job: describeJob(outcome) });
+  // `sample` says which slip went out, so a caller can name it ("kitchen test ticket sent").
+  answer(outcome.result?.ok ? 200 : 502, { ok: outcome.result?.ok === true, sample: chosen, job: describeJob(outcome) });
 }
 
 /**
@@ -668,7 +928,9 @@ async function handleIdentify(res: ServerResponse, printerId: string): Promise<v
 }
 
 function handlePutPrinters(res: ServerResponse, body: unknown): void {
-  const { registry, errors } = parseRegistry(body);
+  // Strict about the serial device: this is the network-facing way in, and an unvalidated path
+  // here is what let a request name any file for a print job to overwrite.
+  const { registry, errors } = parseRegistry(body, { strictDevice: true, strict: true });
   if (errors.length > 0) {
     // Every problem at once. A registry is edited whole, so reporting the first mistake only turns
     // one round trip into four.
@@ -681,6 +943,8 @@ function handlePutPrinters(res: ServerResponse, body: unknown): void {
     sendJson(res, 500, { ok: false, reason: 'write-failed', detail: err instanceof Error ? err.message : String(err) });
     return;
   }
+  // Saving the printer list is how an operator says "try the status readback again".
+  queue().readback.clear();
   log.info(`registry: saved ${registry.printers.length} printer(s)`, {
     event: 'registry.saved', printers: registry.printers.length,
   });
@@ -771,9 +1035,31 @@ function uninstallScope(value: unknown): UninstallScope | null {
 
 /* ------------------------------------------------------------------------------ the server */
 
+/**
+ * One debug line per request: method, path (never the query), status and time taken.
+ *
+ * Off at the default level, so it costs a venue nothing until someone turns debug on to find out
+ * what the POS is actually sending. `/health` and `/status` are left out: the POS and the status
+ * page poll them every few seconds, and they would drown everything else.
+ */
+function accessLog(req: IncomingMessage, res: ServerResponse): void {
+  const path = (req.url ?? '/').split('?')[0] ?? '/';
+  if (req.method === 'GET' && (path === '/health' || path === '/status')) return;
+  const startedAt = Date.now();
+  res.once('finish', () => {
+    const remote = req.socket.remoteAddress ?? '';
+    log.debug(`http: ${req.method} ${path} ${res.statusCode} in ${Date.now() - startedAt}ms`, {
+      event: 'http.request', method: req.method, path, status: res.statusCode,
+      duration_ms: Date.now() - startedAt,
+      remote: /^(::1|127\.|::ffff:127\.)/.test(remote) ? 'loopback' : 'lan',
+    });
+  });
+}
+
 export function createBridgeServer(): Server {
   const handler = (req: IncomingMessage, res: ServerResponse) => {
-    withCors(res);
+    withCors(req, res);
+    accessLog(req, res);
 
     /*
      * `req.url` is a request target — always a path — but `new URL(target, base)` does not know
@@ -825,12 +1111,22 @@ export function createBridgeServer(): Server {
     // venue wifi would hand over the shop's printers to whoever asked first. Loopback is the
     // boundary, exactly as it is for `/enroll`.
     const isPairingPath =
-      path === '/pairing' || path === '/pairing/restart' || path === '/pairing/handoff';
+      path === '/pairing' || path === '/pairing/restart' || path === '/pairing/handoff' || path === '/pairing/lan';
     const openToAnyone =
       path === '/health' || path === '/enroll' || isPairingPath || isPageRequest;
-    if ((path === '/enroll' || isPairingPath) && method !== 'OPTIONS' && !isLoopbackRequest(req)) {
-      sendJson(res, 403, { ok: false, reason: 'not-loopback' });
-      return;
+    if ((path === '/enroll' || isPairingPath) && method !== 'OPTIONS') {
+      if (!isLoopbackRequest(req)) {
+        sendJson(res, 403, { ok: false, reason: 'not-loopback' });
+        return;
+      }
+      const refused = gatePairingRequest(req);
+      if (refused) {
+        log.warn(`pairing: refused ${method} ${path} (${refused.reason})`, {
+          event: 'pairing.refused', reason: refused.reason, origin: req.headers.origin, host: req.headers.host,
+        });
+        sendJson(res, refused.status, { ok: false, reason: refused.reason });
+        return;
+      }
     }
 
     /*
@@ -861,6 +1157,18 @@ export function createBridgeServer(): Server {
         sendJson(res, failure.status, { ok: false, reason: failure.reason });
         return;
       }
+    }
+    // A browser page from a foreign origin may not drive anything here, whatever the token says:
+    // it is answered before the token check, preflight included, so a cross-site page learns
+    // nothing and no print job is ever created for it. `/health` and the page stay open (no CORS
+    // grant, so a foreign page still cannot read them); `/enroll`, `/pairing*` and `/service*`
+    // keep their own, stricter loopback gates above.
+    if (!openToAnyone && !isServicePath && originVerdict(req) === 'refused') {
+      log.warn(`http: refused ${method} ${path} from origin ${String(req.headers.origin)}`, {
+        event: 'http.origin_refused', method, path, origin: req.headers.origin,
+      });
+      sendJson(res, 403, { ok: false, reason: 'origin-not-allowed' });
+      return;
     }
     if (!openToAnyone && method !== 'OPTIONS' && !isAuthorized(req)) {
       sendJson(res, 401, { ok: false, reason: 'unauthorized' });
@@ -900,6 +1208,9 @@ export function createBridgeServer(): Server {
         // relay is refused shows "removed", one with no credential at all shows a code, and one
         // that is simply offline shows neither.
         has_credential: Boolean(state.token),
+        // Additive, and absent unless `pairing_over_lan` is on: the code a terminal types to pair
+        // this computer over the shop network. Loopback only, like the rest of this route.
+        ...(activeLanPairing() ? { lan: activeLanPairing()?.localSnapshot() } : {}),
         relay: relayStatus(),
         qr_svg: snapshot.code ? qrSvg(snapshot.code, 320) : null,
       });
@@ -985,6 +1296,13 @@ export function createBridgeServer(): Server {
         relay: relayStatus(),
         printers: registry.printers.length,
         queue: queue().pending(),
+        // Additive: what this Bridge understands beyond the base contract. `fallback-v1` = `/print`,
+        // `/jobs` and the LAN API take backup printers and fail over (KITCHEN_FAILOVER_CONTRACT.md).
+        features: ['fallback-v1'],
+        // Additive (1.15.1): healthy | cloud_offline | recovering | degraded, and the evidence for
+        // it — when it started, why the last run ended, whether the cloud link is being repaired,
+        // which printers are not answering, when paper last came out. Memory reads only.
+        ...healthFields(),
       });
       return;
     }
@@ -1015,6 +1333,9 @@ export function createBridgeServer(): Server {
           registry_path: registryPath(),
           printers: await printerStatuses(url.searchParams.get('probe') === '1'),
           queue: { pending: queue().pending(), ...queue().depth() },
+          // Memory, loop lag, relay timings and stalled timers, as the periodic `diag.snapshot`
+          // log line reports them — readable here without anyone opening the log file.
+          diagnostics: collectSnapshot(),
         });
       });
       return;
@@ -1073,10 +1394,38 @@ export function createBridgeServer(): Server {
         return;
       }
 
+      /*
+       * The three things somebody standing at this computer can do about pairing over the shop
+       * network (M9). Loopback-gated above with the other `/pairing/*` routes, because each is a
+       * statement that a person is physically here: opening a re-pair window on a paired Bridge,
+       * and replacing the code (which also clears a lock-out). 404 while the feature is off.
+       */
+      if (method === 'POST' && path === '/pairing/lan') {
+        const pairing = activeLanPairing();
+        if (!pairing) {
+          sendJson(res, 404, { ok: false, reason: 'lan-pairing-off' });
+          return;
+        }
+        const action = record.action;
+        if (action === 'allow_repair') pairing.allowRepair();
+        else if (action === 'close_repair') pairing.closeRepair();
+        else if (action === 'new_code') pairing.newCode();
+        else {
+          sendJson(res, 400, { ok: false, reason: 'invalid-body', detail: "action must be 'allow_repair', 'close_repair' or 'new_code'" });
+          return;
+        }
+        sendJson(res, 200, { ok: true, lan: pairing.localSnapshot() });
+        return;
+      }
+
       if (method === 'POST' && path === '/probe') {
         const port = record.port ?? DEFAULT_PRINTER_PORT;
         if (!isDialableTarget(record.ip) || !isValidPort(port)) {
           sendJson(res, 400, { ok: false, reason: 'invalid-body' });
+          return;
+        }
+        if (!isAllowedAdHocTarget(record.ip, port)) {
+          sendJson(res, 400, PORT_NOT_ALLOWED);
           return;
         }
         sendJson(res, 200, { ok: true, ...(await tcpPing(record.ip, port, PROBE_TIMEOUT_MS)) });
@@ -1087,6 +1436,11 @@ export function createBridgeServer(): Server {
         const port = record.port ?? DEFAULT_PRINTER_PORT;
         if (!isValidPort(port)) {
           sendJson(res, 400, { ok: false, reason: 'invalid-body' });
+          return;
+        }
+        // A sweep of the whole subnet on one port is a port scan; keep it to printer ports.
+        if (!isAllowedPrinterPort(port)) {
+          sendJson(res, 400, PORT_NOT_ALLOWED);
           return;
         }
         sendJson(res, 200, await runScan(port));
@@ -1199,6 +1553,10 @@ export function createBridgeServer(): Server {
           sendJson(res, 400, { ok: false, reason: 'invalid-body' });
           return;
         }
+        if (!isAllowedPrinterPort(port)) {
+          sendJson(res, 400, PORT_NOT_ALLOWED);
+          return;
+        }
         sendJson(res, 200, await discoverAll({ network: record.network !== false, port }));
         return;
       }
@@ -1211,7 +1569,7 @@ export function createBridgeServer(): Server {
       if (method === 'POST' && segments[0] === 'printers' && segments.length === 3) {
         const printerId = segments[1] ?? '';
         if (segments[2] === 'test') {
-          await handleTestPrint(res, printerId);
+          await handleTestPrint(res, printerId, value);
           return;
         }
         if (segments[2] === 'identify') {
@@ -1226,4 +1584,14 @@ export function createBridgeServer(): Server {
 
   const tls = tlsOptions();
   return tls ? createTlsServer(tls, handler) : createServer(handler);
+}
+
+/** `state` + `health` for `/health`. A failure here must never take the liveness answer down with it. */
+function healthFields(): { state?: string; health?: BridgeHealth } {
+  try {
+    const health = bridgeHealth();
+    return { state: health.state, health };
+  } catch {
+    return {};
+  }
 }

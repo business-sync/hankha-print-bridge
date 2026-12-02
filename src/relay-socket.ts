@@ -20,6 +20,7 @@ import { request as httpsRequest } from 'node:https';
 // not a bare Duplex — which is what makes setNoDelay available, and it matters: without it Nagle
 // delays a small job frame by up to 40 ms behind the previous write.
 import type { Socket } from 'node:net';
+import { log } from './log.js';
 
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
@@ -33,11 +34,31 @@ const OP_PONG = 0xa;
 /** Refuse a frame large enough to be an attack rather than a print job. */
 const MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
 
+/**
+ * Who ended a connection. The first question anyone asks about a dropped feed, and the one a
+ * close code alone cannot answer — 1006 is both "we gave up on a silent link" and "the network
+ * died under us".
+ *
+ *  - `local`: this process closed it (idle timeout, ack timeout, a frame it refused, shutdown).
+ *  - `remote`: the server sent a close frame.
+ *  - `network`: the TCP connection ended or errored with no close frame — a reset, a dropped
+ *    route, a proxy cutting it.
+ */
+export type ClosedBy = 'local' | 'remote' | 'network';
+
+export interface CloseInfo {
+  code: number;
+  reason: string;
+  closed_by: ClosedBy;
+  /** The socket error behind a `network` close (ECONNRESET, ETIMEDOUT…), when there was one. */
+  error_code?: string;
+}
+
 export interface WebSocketClient {
   send(text: string): void;
   close(code?: number, reason?: string): void;
   /** Resolves once the connection is fully closed, for whatever reason. Never rejects. */
-  readonly closed: Promise<{ code: number; reason: string }>;
+  readonly closed: Promise<CloseInfo>;
 }
 
 /**
@@ -49,10 +70,13 @@ export interface WebSocketClient {
  */
 export class WebSocketHandshakeError extends Error {
   readonly status: number | null;
-  constructor(message: string, status: number | null) {
+  /** The socket error code when the handshake never got an HTTP answer at all. */
+  readonly code: string | undefined;
+  constructor(message: string, status: number | null, code?: string) {
     super(message);
     this.name = 'WebSocketHandshakeError';
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -142,7 +166,239 @@ export function parseFrame(buffer: Buffer): ParsedFrame | null {
   return { fin, opcode, payload, size: offset + length };
 }
 
+/**
+ * Connect, with whichever client actually works on this runtime.
+ *
+ * The shipped binary is compiled by Bun, and Bun's `node:http` never emits `'upgrade'`: it hands
+ * the server's `101 Switching Protocols` to `'response'`, like any other answer. The hand-written
+ * client below therefore read every successful handshake as a refusal ("server answered HTTP 101
+ * instead of upgrading") on every installed bridge, and the relay quietly ran on long-polling
+ * forever. Under Bun the runtime's own WebSocket is used instead; under Node (the tests, `npm run
+ * dev`) the hand-written one, which is what Node supports.
+ */
 export function connectWebSocket(options: ConnectOptions): Promise<WebSocketClient> {
+  const Native = nativeWebSocket();
+  return Native ? connectNativeWebSocket(options, Native) : connectRawWebSocket(options);
+}
+
+/**
+ * The slice of a WHATWG WebSocket this needs, plus the two non-standard parts Bun adds: headers on
+ * the handshake (the bearer token) and `ping()`. Declared here because the project compiles
+ * against Node's types only.
+ */
+interface NativeSocket {
+  readonly readyState: number;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  ping?(): void;
+  terminate?(): void;
+  addEventListener(type: string, listener: (event: NativeEvent) => void): void;
+}
+interface NativeEvent {
+  data?: unknown;
+  code?: number;
+  reason?: string;
+  message?: string;
+}
+export type NativeWebSocketCtor = new (url: string, init: { headers?: Record<string, string> }) => NativeSocket;
+
+function nativeWebSocket(): NativeWebSocketCtor | null {
+  if (!process.versions.bun) return null;
+  const Ctor = (globalThis as { WebSocket?: unknown }).WebSocket;
+  return typeof Ctor === 'function' ? (Ctor as NativeWebSocketCtor) : null;
+}
+
+/**
+ * What the server answers to the upgrade request, when a native handshake failed.
+ *
+ * A native WebSocket reports every refusal as the same "Expected 101 status code", and the
+ * status is what the relay acts on: 401 means the token was revoked, 404/426 that this server has
+ * no socket route. So the request is repeated over `node:http` to read it. A 101 here (the server
+ * changed its mind between the two) is closed at once and reported as transient.
+ */
+function handshakeStatus(options: ConnectOptions): Promise<WebSocketHandshakeError> {
+  return new Promise((resolve) => {
+    const url = new URL(options.url);
+    const secure = url.protocol === 'wss:' || url.protocol === 'https:';
+    const req = (secure ? httpsRequest : httpRequest)({
+      protocol: secure ? 'https:' : 'http:',
+      hostname: url.hostname,
+      port: url.port || (secure ? 443 : 80),
+      path: `${url.pathname}${url.search}`,
+      method: 'GET',
+      headers: {
+        ...options.headers,
+        Connection: 'Upgrade',
+        Upgrade: 'websocket',
+        'Sec-WebSocket-Key': randomBytes(16).toString('base64'),
+        'Sec-WebSocket-Version': '13',
+      },
+    });
+    let done = false;
+    const answer = (err: WebSocketHandshakeError) => {
+      if (done) return;
+      done = true;
+      req.destroy();
+      resolve(err);
+    };
+    const upgraded = () => answer(new WebSocketHandshakeError('the server accepted the upgrade only on a second try', null));
+    req.setTimeout(options.timeoutMs ?? 15_000, () => answer(new WebSocketHandshakeError('the handshake timed out', null, 'ETIMEDOUT')));
+    req.on('error', (err: NodeJS.ErrnoException) => answer(new WebSocketHandshakeError(err.message, null, err.code)));
+    req.on('upgrade', (_res, socket: Socket) => {
+      socket.destroy();
+      upgraded();
+    });
+    req.on('response', (res) => {
+      res.resume();
+      if (res.statusCode === 101) {
+        res.socket?.destroy();
+        upgraded();
+        return;
+      }
+      answer(new WebSocketHandshakeError(`server answered HTTP ${res.statusCode} instead of upgrading`, res.statusCode ?? null));
+    });
+    req.end();
+  });
+}
+
+/** The runtime's own WebSocket behind the same `WebSocketClient` shape. Exported for the tests. */
+export function connectNativeWebSocket(options: ConnectOptions, Native: NativeWebSocketCtor): Promise<WebSocketClient> {
+  return new Promise((resolve, reject) => {
+    let ws: NativeSocket;
+    try {
+      ws = new Native(options.url, { headers: options.headers });
+    } catch (err) {
+      reject(new WebSocketHandshakeError(err instanceof Error ? err.message : String(err), null));
+      return;
+    }
+
+    let opened = false;
+    let finished = false;
+    let closedBy: ClosedBy = 'network';
+    let closeCode = 1006;
+    let closeReason = 'connection lost';
+    let errorMessage: string | undefined;
+    let idleTimer: NodeJS.Timeout | undefined;
+    let pingTimer: NodeJS.Timeout | undefined;
+    let resolveClosed: (value: CloseInfo) => void = () => {};
+    const closed = new Promise<CloseInfo>((r) => {
+      resolveClosed = r;
+    });
+
+    /** Drop the connection without a close handshake, where the runtime can. */
+    const terminate = () => {
+      if (typeof ws.terminate === 'function') ws.terminate();
+      else ws.close();
+    };
+
+    const handshakeTimer = setTimeout(() => {
+      if (opened) return;
+      finished = true;
+      terminate();
+      reject(new WebSocketHandshakeError('the handshake timed out', null, 'ETIMEDOUT'));
+    }, options.timeoutMs ?? 15_000);
+
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(idleTimer);
+      clearInterval(pingTimer);
+      resolveClosed({ code: closeCode, reason: closeReason, closed_by: closedBy });
+    };
+    /** A close this process decided on. */
+    const closeLocally = (code: number, reason: string) => {
+      if (finished) return;
+      closedBy = 'local';
+      closeCode = code;
+      closeReason = reason;
+      try {
+        // 1006 cannot be sent on the wire; a dead link is simply dropped.
+        if (code === 1006) terminate();
+        else ws.close(code, reason);
+      } catch {
+        terminate();
+      }
+      // Do not wait for the server's close frame forever: a half-open connection is exactly what a
+      // shutdown must not hang on.
+      setTimeout(finish, 1000).unref();
+    };
+
+    const idleMs = options.idleTimeoutMs ?? 0;
+    const armIdle = () => {
+      if (idleMs <= 0 || finished) return;
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => closeLocally(1006, 'no traffic from server'), idleMs);
+    };
+
+    ws.addEventListener('open', () => {
+      opened = true;
+      clearTimeout(handshakeTimer);
+      if (idleMs > 0) {
+        armIdle();
+        // Without `ping()` the server's own pings (which also reset the timer) carry the liveness.
+        if (typeof ws.ping === 'function') {
+          pingTimer = setInterval(() => {
+            try {
+              ws.ping?.();
+            } catch {
+              // A socket closing under us; its close event finishes the session.
+            }
+          }, Math.max(1, Math.floor(idleMs / 3)));
+        }
+      }
+      resolve({
+        send: (text: string) => {
+          if (!finished && ws.readyState === 1) ws.send(text);
+        },
+        close: (code = 1000, reason = '') => closeLocally(code, reason),
+        closed,
+      });
+    });
+
+    ws.addEventListener('message', (event) => {
+      armIdle();
+      // Binary frames are accepted and dropped, as in the hand-written client.
+      if (typeof event.data !== 'string') return;
+      if (Buffer.byteLength(event.data) > MAX_MESSAGE_BYTES) {
+        closeLocally(1009, 'message too large');
+        return;
+      }
+      try {
+        options.onMessage(event.data);
+      } catch (err) {
+        log.error('relay: a websocket message handler threw', {
+          event: 'relay.ws.handler_error', bytes: event.data.length, err, expected: false,
+        });
+      }
+    });
+    ws.addEventListener('ping', armIdle);
+    ws.addEventListener('pong', armIdle);
+
+    ws.addEventListener('error', (event) => {
+      errorMessage = event.message;
+    });
+
+    ws.addEventListener('close', (event) => {
+      if (!opened) {
+        if (finished) return;
+        finished = true;
+        clearTimeout(handshakeTimer);
+        void handshakeStatus(options).then(reject);
+        return;
+      }
+      if (closedBy !== 'local') {
+        closeCode = event.code ?? 1006;
+        closeReason = event.reason || (closeCode === 1006 && errorMessage ? `connection lost: ${errorMessage}` : event.reason ?? '');
+        // A close frame from the server arrives as a real code; an abnormal 1006 never crossed the
+        // wire and is the network dropping out from under us.
+        closedBy = closeCode === 1006 ? 'network' : 'remote';
+      }
+      finish();
+    });
+  });
+}
+
+function connectRawWebSocket(options: ConnectOptions): Promise<WebSocketClient> {
   return new Promise((resolve, reject) => {
     const url = new URL(options.url);
     const secure = url.protocol === 'wss:' || url.protocol === 'https:';
@@ -172,8 +428,8 @@ export function connectWebSocket(options: ConnectOptions): Promise<WebSocketClie
       reject(err);
     };
 
-    req.setTimeout(timeoutMs, () => fail(new WebSocketHandshakeError('the handshake timed out', null)));
-    req.on('error', (err) => fail(new WebSocketHandshakeError(err.message, null)));
+    req.setTimeout(timeoutMs, () => fail(new WebSocketHandshakeError('the handshake timed out', null, 'ETIMEDOUT')));
+    req.on('error', (err: NodeJS.ErrnoException) => fail(new WebSocketHandshakeError(err.message, null, err.code)));
 
     // An ordinary response means the server declined to upgrade. 404 and 426 are the two that mean
     // "this endpoint does not exist", which the relay remembers rather than retrying.
@@ -199,12 +455,14 @@ export function connectWebSocket(options: ConnectOptions): Promise<WebSocketClie
       let fragmentOpcode = 0;
       let closeCode = 1006;
       let closeReason = 'connection lost';
+      let closedBy: ClosedBy = 'network';
+      let errorCode: string | undefined;
       let finished = false;
       let idleTimer: NodeJS.Timeout | undefined;
       let pingTimer: NodeJS.Timeout | undefined;
 
-      let resolveClosed: (value: { code: number; reason: string }) => void = () => {};
-      const closed = new Promise<{ code: number; reason: string }>((r) => {
+      let resolveClosed: (value: CloseInfo) => void = () => {};
+      const closed = new Promise<CloseInfo>((r) => {
         resolveClosed = r;
       });
 
@@ -214,7 +472,19 @@ export function connectWebSocket(options: ConnectOptions): Promise<WebSocketClie
         clearTimeout(idleTimer);
         clearInterval(pingTimer);
         socket.destroy();
-        resolveClosed({ code: closeCode, reason: closeReason });
+        resolveClosed({
+          code: closeCode,
+          reason: closeReason,
+          closed_by: closedBy,
+          ...(errorCode ? { error_code: errorCode } : {}),
+        });
+      };
+      /** A close this process decided on. */
+      const closeLocally = (code: number, reason: string) => {
+        closeCode = code;
+        closeReason = reason;
+        closedBy = 'local';
+        finish();
       };
 
       const write = (opcode: number, payload: Buffer) => {
@@ -233,9 +503,7 @@ export function connectWebSocket(options: ConnectOptions): Promise<WebSocketClie
        */
       const drain = () => {
         if (buffer.length > MAX_MESSAGE_BYTES) {
-          closeCode = 1009;
-          closeReason = 'message too large';
-          finish();
+          closeLocally(1009, 'message too large');
           return;
         }
 
@@ -244,9 +512,7 @@ export function connectWebSocket(options: ConnectOptions): Promise<WebSocketClie
           try {
             frame = parseFrame(buffer);
           } catch (err) {
-            closeCode = 1002;
-            closeReason = err instanceof Error ? err.message : 'protocol error';
-            finish();
+            closeLocally(1002, err instanceof Error ? err.message : 'protocol error');
             return;
           }
           if (!frame) return;
@@ -263,8 +529,12 @@ export function connectWebSocket(options: ConnectOptions): Promise<WebSocketClie
               break;
 
             case OP_CLOSE: {
-              closeCode = frame.payload.length >= 2 ? frame.payload.readUInt16BE(0) : 1005;
-              closeReason = frame.payload.subarray(2).toString('utf8');
+              // Our own close() also ends here when the server echoes it; that stays local.
+              if (closedBy !== 'local') {
+                closeCode = frame.payload.length >= 2 ? frame.payload.readUInt16BE(0) : 1005;
+                closeReason = frame.payload.subarray(2).toString('utf8');
+                closedBy = 'remote';
+              }
               write(OP_CLOSE, frame.payload.subarray(0, 2));
               finish();
               return;
@@ -287,17 +557,19 @@ export function connectWebSocket(options: ConnectOptions): Promise<WebSocketClie
               if (fragmentOpcode === OP_TEXT) {
                 try {
                   options.onMessage(message.toString('utf8'));
-                } catch {
-                  /* a bad message must not take the connection down */
+                } catch (err) {
+                  // A bad message must not take the connection down — but a handler that throws
+                  // is a bug, and it used to vanish without a trace.
+                  log.error('relay: a websocket message handler threw', {
+                    event: 'relay.ws.handler_error', bytes: message.length, err, expected: false,
+                  });
                 }
               }
               break;
             }
 
             default:
-              closeCode = 1002;
-              closeReason = `unknown opcode ${frame.opcode}`;
-              finish();
+              closeLocally(1002, `unknown opcode ${frame.opcode}`);
               return;
           }
         }
@@ -307,11 +579,7 @@ export function connectWebSocket(options: ConnectOptions): Promise<WebSocketClie
       const armIdle = () => {
         if (idleMs <= 0 || finished) return;
         clearTimeout(idleTimer);
-        idleTimer = setTimeout(() => {
-          closeCode = 1006;
-          closeReason = 'no traffic from server';
-          finish();
-        }, idleMs);
+        idleTimer = setTimeout(() => closeLocally(1006, 'no traffic from server'), idleMs);
       };
       if (idleMs > 0) {
         armIdle();
@@ -324,7 +592,15 @@ export function connectWebSocket(options: ConnectOptions): Promise<WebSocketClie
         drain();
       });
 
-      socket.on('error', () => finish());
+      socket.on('error', (err: NodeJS.ErrnoException) => {
+        // Keep what actually happened. This used to be dropped, and every reset, timeout and
+        // unreachable network was reported as the same `1006 connection lost`.
+        if (!finished && closedBy === 'network') {
+          errorCode = err.code;
+          closeReason = `connection lost${err.code ? `: ${err.code}` : ''}`;
+        }
+        finish();
+      });
       socket.on('close', () => finish());
       socket.on('end', () => finish());
 
@@ -337,6 +613,7 @@ export function connectWebSocket(options: ConnectOptions): Promise<WebSocketClie
           write(OP_CLOSE, payload);
           closeCode = code;
           closeReason = reason;
+          closedBy = 'local';
           // Do not wait for the server's close frame forever: a half-open connection is exactly
           // what a shutdown must not hang on.
           setTimeout(finish, 1000).unref();

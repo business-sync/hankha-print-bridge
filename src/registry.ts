@@ -12,6 +12,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname, join } from 'node:path';
 import { isPrivateIpv4 } from './lan.js';
 import { stateDir } from './identity.js';
+import { log } from './log.js';
 
 export type TransportKind = 'network' | 'usb' | 'serial';
 export type PrinterType = 'receipt' | 'label';
@@ -64,6 +65,13 @@ export interface PrinterRecord {
   /** serial + Bluetooth-SPP: the character device, e.g. `/dev/tty.RPP02N-Port` or `COM3`. */
   device?: string;
   baud?: number;
+
+  /**
+   * Ask the printer for its status after each job (paper out, cover open, error) and confirm the
+   * print on a healthy answer. OFF unless exactly `true`: some models print, swallow or choke on the
+   * status bytes. Only valid on a network ESC/POS receipt printer. See `printer-status.ts`.
+   */
+  status_readback?: boolean;
 
   /** receipts: printable width in dots. 384 on 58 mm paper, 576 on 80 mm. */
   dots_per_line?: number;
@@ -126,7 +134,7 @@ function optionalInt(
  * A registry is edited by hand or pushed whole through `PUT /printers`, so telling an operator
  * about all four mistakes at once is the difference between one round trip and four.
  */
-function parsePrinter(value: unknown, index: number, errors: string[]): PrinterRecord | null {
+function parsePrinter(value: unknown, index: number, errors: string[], options: ParseOptions = {}): PrinterRecord | null {
   const raw = asRecord(value);
   const where = `printers[${index}]`;
   if (!raw) {
@@ -207,6 +215,17 @@ function parsePrinter(value: unknown, index: number, errors: string[]): PrinterR
   if (transport === 'network' && !address) errors.push(`${where}: a network printer needs an address`);
   if (transport === 'usb' && !queue) errors.push(`${where}: a usb printer needs a queue name`);
   if (transport === 'serial' && !device) errors.push(`${where}: a serial printer needs a device path`);
+  if (device !== undefined && !isAllowedSerialDevice(device)) {
+    if (options.strictDevice) {
+      errors.push(
+        `${where}: device '${device}' is not a serial port path (expected ${process.platform === 'win32' ? 'COM3' : '/dev/cu.* or /dev/tty*'})`
+      );
+    } else {
+      log.warn(`printers.json: ${where} device '${device}' is outside the usual serial port paths — kept, but check it`, {
+        event: 'registry.device_unusual', device,
+      });
+    }
+  }
 
   const dots_per_line = optionalInt(raw.dots_per_line, 'dots_per_line', where, errors, 8, 4096);
   const codepage = optionalInt(raw.codepage, 'codepage', where, errors, 0, 255);
@@ -214,6 +233,31 @@ function parsePrinter(value: unknown, index: number, errors: string[]): PrinterR
   const height_mm = optionalInt(raw.height_mm, 'height_mm', where, errors, 1, 1000);
   const gap_mm = optionalInt(raw.gap_mm, 'gap_mm', where, errors, 0, 100);
   const dpi = optionalInt(raw.dpi, 'dpi', where, errors, 100, 1200);
+
+  /*
+   * The opt-in is strict about its type for the same reason `enabled` is: the string "false" is
+   * truthy to a careless reader, and this switch turns on bytes that some printers print as text.
+   * It is also only meaningful on a network ESC/POS receipt printer; anywhere else it is refused
+   * when a person pushes it (PUT /printers) and merely dropped, with a warning, when it is read
+   * from a file already on disk, so an upgrade never makes a working printer vanish.
+   */
+  let status_readback: boolean | undefined;
+  if (raw.status_readback !== undefined && raw.status_readback !== null) {
+    if (typeof raw.status_readback !== 'boolean') {
+      errors.push(`${where}: status_readback must be true or false`);
+    } else if (raw.status_readback) {
+      const fits = transport === 'network' && type === 'receipt' && language === 'escpos';
+      if (fits) {
+        status_readback = true;
+      } else if (options.strict) {
+        errors.push(`${where}: status_readback needs a network ESC/POS receipt printer`);
+      } else {
+        log.warn(`printers.json: ${where} status_readback ignored — it needs a network ESC/POS receipt printer`, {
+          event: 'registry.status_readback_ignored', printer: id,
+        });
+      }
+    }
+  }
 
   if (type === 'label' && (width_mm === undefined || height_mm === undefined)) {
     errors.push(`${where}: a label printer needs width_mm and height_mm`);
@@ -235,6 +279,8 @@ function parsePrinter(value: unknown, index: number, errors: string[]): PrinterR
     device,
     baud: baud ?? (transport === 'serial' ? DEFAULT_BAUD : undefined),
     dots_per_line: dots_per_line ?? (type === 'receipt' ? DEFAULT_DOTS_PER_LINE : undefined),
+    // Present only when on, so a registry that never used it serialises exactly as before.
+    ...(status_readback ? { status_readback: true } : {}),
     codepage,
     width_mm,
     height_mm,
@@ -254,7 +300,41 @@ export const DEFAULT_LABEL_DPI = 203;
 /** The die-cut gap between labels on a roll. */
 export const DEFAULT_LABEL_GAP_MM = 2;
 
-export function parseRegistry(value: unknown): ParseResult {
+/*
+ * Which serial `device` values a registry may name.
+ *
+ * The serial driver opens the path write-only, as whatever account runs the bridge — SYSTEM on a
+ * Windows till, root in the macOS daemon. With nothing constraining the value, anyone who could
+ * reach `PUT /printers` (every device on the venue network, when the LAN option is on and no
+ * token is set) could point a "printer" at any existing file and have a print job overwrite it.
+ * A printer's device node has one of a handful of shapes, so only those are accepted.
+ *
+ * Not a security boundary on its own — the LAN needs a token and a separate print-only listener
+ * (later milestones) — but it removes the worst thing an unauthenticated request could do here.
+ */
+const POSIX_DEVICE =
+  /^\/dev\/(?:(?:tty|cu)[A-Za-z0-9._-]+|rfcomm\d+|usb\/lp\d+|lp\d+|serial\/by-(?:id|path)\/[A-Za-z0-9._:+-]+)$/;
+const WINDOWS_DEVICE = /^(?:\\\\\.\\)?COM(?:[1-9]|[1-9]\d{1,2})$/i;
+
+export function isAllowedSerialDevice(device: string, platform: NodeJS.Platform = process.platform): boolean {
+  return platform === 'win32' ? WINDOWS_DEVICE.test(device) : POSIX_DEVICE.test(device);
+}
+
+export interface ParseOptions {
+  /**
+   * Refuse a serial device outside the allow-list. Set for registries arriving over the network
+   * (`PUT /printers`). Left off when READING the file already on disk: an upgrade must not make a
+   * working printer with an unusual device path vanish — that is logged instead.
+   */
+  strictDevice?: boolean;
+  /**
+   * Refuse a setting that does not fit the printer instead of quietly dropping it. Set for
+   * registries arriving over the network, for the same reason as `strictDevice`.
+   */
+  strict?: boolean;
+}
+
+export function parseRegistry(value: unknown, options: ParseOptions = {}): ParseResult {
   const errors: string[] = [];
   const raw = asRecord(value);
   if (!raw) return { registry: { ...EMPTY_REGISTRY, printers: [] }, errors: ['registry must be an object'] };
@@ -265,7 +345,7 @@ export function parseRegistry(value: unknown): ParseResult {
   const printers: PrinterRecord[] = [];
   const seen = new Set<string>();
   for (const [index, entry] of list.entries()) {
-    const printer = parsePrinter(entry, index, errors);
+    const printer = parsePrinter(entry, index, errors, options);
     if (!printer) continue;
     if (seen.has(printer.id)) {
       errors.push(`printers[${index}]: duplicate id '${printer.id}'`);
@@ -310,11 +390,13 @@ export function loadRegistry(): Registry {
     cached = registry;
     if (errors.length > 0) {
       // Surfaced through /status too; logging here is what an operator sees at startup.
-      for (const error of errors) process.stderr.write(`printers.json: ${error}\n`);
+      for (const error of errors) log.warn(`printers.json: ${error}`, { event: 'registry.invalid_entry', path, detail: error });
     }
     return cached;
   } catch (err) {
-    process.stderr.write(`printers.json is unreadable (${err instanceof Error ? err.message : String(err)}) — starting with no printers\n`);
+    log.error(`printers.json is unreadable (${err instanceof Error ? err.message : String(err)}) — starting with no printers`, {
+      event: 'registry.unreadable', path, err,
+    });
     cached = { ...EMPTY_REGISTRY, printers: [] };
     return cached;
   }

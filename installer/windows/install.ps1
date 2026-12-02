@@ -22,6 +22,23 @@
   private firewall profile. Off by default: a POS served over https can only reach a bridge on
   localhost, so most tills never need it.
 
+  An upgrade KEEPS this setting: running install.ps1 again without -Lan leaves a bridge that was
+  installed with -Lan serving the network (and re-adds its firewall rule). Pass -NoLan to turn it
+  off. (Until M5 a plain reinstall silently switched it off.)
+
+.PARAMETER NoLan
+  Turn the legacy 9200 network option off, deleting bridge.env and its firewall rule.
+
+.PARAMETER LanApi
+  The signed LAN print API for tablets and phones (port 9201, see docs/printing). Three values:
+    keep  (default) leave it exactly as it is: an enabled <DataDir>\lan.json stays enabled, and
+          its firewall rule is re-asserted; a bridge that never had it stays without it.
+    on    write lan.json {enabled, port 9201, host 0.0.0.0} and open TCP 9201 on the PRIVATE
+          firewall profile only (never Public or Domain).
+    off   delete lan.json and the rule. The bridge's LAN key (lan-key.json) is kept, so turning
+          it back on does not invalidate tickets already issued.
+  With no lan.json the bridge opens no new port at all.
+
 .PARAMETER SkipCopy
   Files are already in place (how Setup.exe calls this) — just register and start.
 
@@ -33,6 +50,8 @@
 [CmdletBinding()]
 param(
   [switch]$Lan,
+  [switch]$NoLan,
+  [ValidateSet('keep', 'on', 'off')][string]$LanApi = 'keep',
   [switch]$SkipCopy,
   [int]$Port = 9200,
   [string]$InstallDir = (Join-Path $env:ProgramFiles 'Hankha\Print Bridge')
@@ -80,7 +99,17 @@ if (-not $SkipCopy -and ((Resolve-Path $Source).Path -ne (Resolve-Path $InstallD
 # ---------------------------------------------------------------- bind address
 
 $envFile = Join-Path $DataDir 'bridge.env'
-if ($Lan) {
+
+# Upgrades keep what the operator chose (hazard 17): the Setup.exe runs this script with no
+# network flag on every upgrade, and the old code read "no -Lan" as "turn it off".
+$envText = if (Test-Path $envFile) { Get-Content -Path $envFile -ErrorAction SilentlyContinue } else { @() }
+$hadLan = [bool]($envText | Where-Object { $_ -match '^\s*PRINT_BRIDGE_HOST\s*=\s*0\.0\.0\.0\s*$' })
+if ($hadLan -and -not $PSBoundParameters.ContainsKey('Port')) {
+  $kept = $envText | Where-Object { $_ -match '^\s*PRINT_BRIDGE_PORT\s*=\s*(\d{2,5})\s*$' } | Select-Object -First 1
+  if ($kept -and $kept -match '(\d{2,5})') { $Port = [int]$Matches[1] }
+}
+
+if ($Lan -or ($hadLan -and -not $NoLan)) {
   Write-Host 'Allowing other terminals on this network...'
   @('# Overrides read by print-bridge.cmd at startup.',
     'PRINT_BRIDGE_HOST=0.0.0.0',
@@ -89,13 +118,63 @@ if ($Lan) {
   netsh advfirewall firewall add rule name="Hankha Print Bridge" dir=in action=allow `
     protocol=TCP localport=$Port profile=private | Out-Null
 } else {
-  # A previous -Lan install would otherwise keep listening wide after a plain reinstall.
+  # -NoLan, or a bridge that never had it: a previous -Lan install must not keep listening wide.
   Remove-Item $envFile -ErrorAction SilentlyContinue
   netsh advfirewall firewall delete rule name="Hankha Print Bridge" 2>$null | Out-Null
   if ($Port -ne 9200) {
     @('PRINT_BRIDGE_HOST=127.0.0.1', "PRINT_BRIDGE_PORT=$Port") |
       Set-Content -Path $envFile -Encoding ASCII
   }
+}
+
+# ---------------------------------------------------------------- LAN print API (port 9201)
+#
+# The bridge reads <DataDir>\lan.json at startup; without it no extra port is opened. This block
+# only writes or removes that file and the firewall rule beside it - the bridge does the rest.
+# Written as ASCII on purpose: Windows PowerShell's "UTF8" adds a byte-order mark, and the
+# bridge's JSON parser refuses a file that starts with one (it would then stay OFF, silently).
+# print-bridge.cmd never touches lan.json, so a reboot or a task restart keeps the choice.
+
+$lanFile = Join-Path $DataDir 'lan.json'
+$lanRule = 'Hankha Print Bridge LAN API'
+$lanPort = 9201
+
+function Get-LanApiState {
+  # Returns the port when lan.json says {"enabled": true}, otherwise $null. Never throws.
+  try {
+    if (-not (Test-Path $lanFile)) { return $null }
+    $c = Get-Content -Raw -Path $lanFile | ConvertFrom-Json
+    if ($c.enabled -ne $true) { return $null }
+    if ($c.port -is [int] -or $c.port -is [long]) { return [int]$c.port }
+    return 9201
+  } catch { return $null }
+}
+
+switch ($LanApi) {
+  'on' {
+    Write-Host 'Turning on the LAN print API (port 9201, private networks only)...'
+    '{"enabled":true,"port":9201,"host":"0.0.0.0"}' | Set-Content -Path $lanFile -Encoding ASCII
+    $lanPort = 9201
+    $lanActive = $true
+  }
+  'off' {
+    Write-Host 'Turning off the LAN print API...'
+    Remove-Item $lanFile -ErrorAction SilentlyContinue
+    $lanActive = $false
+  }
+  default {
+    $kept = Get-LanApiState
+    $lanActive = ($null -ne $kept)
+    if ($lanActive) { $lanPort = $kept }
+  }
+}
+
+netsh advfirewall firewall delete rule name="$lanRule" 2>$null | Out-Null
+if ($lanActive) {
+  # profile=private: the rule never applies on a Public or Domain network.
+  netsh advfirewall firewall add rule name="$lanRule" dir=in action=allow `
+    protocol=TCP localport=$lanPort profile=private | Out-Null
+  Write-Host "LAN print API is ON (TCP $lanPort, private network profile)."
 }
 
 # ---------------------------------------------------------------- scheduled task
@@ -116,31 +195,53 @@ $settings = New-ScheduledTaskSettingsSet `
   -ExecutionTimeLimit ([TimeSpan]::Zero) `
   -RestartInterval (New-TimeSpan -Minutes 1) -RestartCount 999
 
-# Backstop: RestartOnFailure only fires when the task ENDS in an error. A process that exits
-# cleanly, or is killed, leaves the task simply "not running" and nothing brings it back until
-# reboot. A repeating trigger re-runs it every five minutes, which IgnoreNew turns into a no-op
-# whenever it is already up — so this costs nothing and self-heals everything else.
+# Three triggers, each able to start the bridge on its own; MultipleInstances IgnoreNew turns every
+# one that fires while it is already up into a no-op.
+#
+#  - At startup: the normal start.
+#  - Every 5 minutes from NOW: the backstop for a supervisor that was itself killed (an installer,
+#    Task Manager). Until 1.15.1 this repetition was copied onto the startup trigger, which only
+#    starts counting at a real boot — so after an install or upgrade it did nothing until the next
+#    reboot, and a till that sleeps overnight instead of rebooting never got one. One venue's bridge
+#    stayed down for almost two hours that way.
+#  - At logon: a till that was off when a 5-minute slot passed, or whose boot trigger was skipped
+#    by Fast Startup, is covered as soon as someone signs in.
+#
+# Restarting the bridge after it stops is the job of the supervisor inside the exe (print-bridge.cmd
+# runs it with --supervise), not of RestartInterval: Task Scheduler never restarted the bridge after
+# any of the 13 exits in that venue's log. The RestartInterval setting above stays as a harmless extra.
 #
 # No -RepetitionDuration, on purpose: leaving it out is how the task XML says "indefinitely".
 # The old idiom, ([TimeSpan]::MaxValue), is serialised as P99999999DT23H59M59S, which Task
 # Scheduler on current Windows 10/11 builds rejects at registration (0x80041318, "The task XML
 # contains a value which is incorrectly formatted or out of range") — and it rejected the WHOLE
 # task, so nothing was registered and every install died right here.
-$heartbeat = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5)
-$withHeartbeat = New-ScheduledTaskTrigger -AtStartup
-$withHeartbeat.Repetition = $heartbeat.Repetition
+$atStartup = New-ScheduledTaskTrigger -AtStartup
+$everyFiveMinutes = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
+$atLogOn = New-ScheduledTaskTrigger -AtLogOn
 
 $description = 'Lets the POS terminal print to network printers.'
 try {
   Register-ScheduledTask -TaskName $TaskName -Action $action -Principal $principal `
-    -Settings $settings -Trigger $withHeartbeat -Description $description -Force | Out-Null
+    -Settings $settings -Trigger @($atStartup, $everyFiveMinutes, $atLogOn) -Description $description -Force | Out-Null
 } catch {
-  # The heartbeat is the only part of the task that varies by Windows build. Boot + restart-
-  # on-failure alone is still a working install, so never fail the whole setup over the extra.
+  # The repeating trigger is the only part of the task that varies by Windows build. Boot + logon
+  # plus the supervisor is still a working install, so never fail the whole setup over the extra.
   # If THIS registration fails too, the error is real and the script stops on it as before.
-  Write-Warning "Could not register the 5-minute self-heal trigger ($($_.Exception.Message)). The bridge will still start at boot and restart after a crash."
+  Write-Warning "Could not register the 5-minute self-heal trigger ($($_.Exception.Message)). The bridge will still start at boot and logon, and its supervisor restarts it after a crash."
   Register-ScheduledTask -TaskName $TaskName -Action $action -Principal $principal `
-    -Settings $settings -Trigger (New-ScheduledTaskTrigger -AtStartup) -Description $description -Force | Out-Null
+    -Settings $settings -Trigger @($atStartup, $atLogOn) -Description $description -Force | Out-Null
+}
+
+# Say what was actually registered, so an install log shows whether the self-heal is armed.
+try {
+  foreach ($t in (Get-ScheduledTask -TaskName $TaskName).Triggers) {
+    $kind = $t.CimClass.CimClassName -replace '^MSFT_Task', '' -replace 'Trigger$', ''
+    $every = if ($t.Repetition -and $t.Repetition.Interval) { " every $($t.Repetition.Interval)" } else { '' }
+    Write-Host "  trigger: $kind$every"
+  }
+} catch {
+  Write-Warning "Could not read back the task's triggers: $($_.Exception.Message)"
 }
 
 Start-ScheduledTask -TaskName $TaskName
