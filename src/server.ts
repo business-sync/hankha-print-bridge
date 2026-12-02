@@ -14,7 +14,7 @@ import {
 } from './lan.js';
 import { discoverAll, transportAvailability } from './discovery.js';
 import { isValidEnrollCode, normalizeEnrollCode } from './enroll-code.js';
-import { prepare, targetFrom, type JobRequest } from './jobs.js';
+import { parseFallback, prepare, targetFrom, type JobRequest } from './jobs.js';
 import { log } from './log.js';
 import { collectSnapshot } from './diagnostics.js';
 import { INDEX_CSP, INDEX_HTML } from './page.js';
@@ -41,7 +41,7 @@ import {
   type ActionOutcome,
   type UninstallScope,
 } from './service-actions.js';
-import { describeJob, isSafeJobId, queue, SpoolWriteError, type JobRecord } from './queue.js';
+import { describeJob, isSafeJobId, queue, SpoolWriteError, targetAddress, type JobRecord } from './queue.js';
 import { defaultPrinter, findPrinter, loadRegistry, parseRegistry, registryPath, saveRegistry } from './registry.js';
 import { loadState, stateDir, statePath } from './identity.js';
 import { enroll, isRelayRejected, isRelayRunning, relayStatus, startRelay, wakeRelay } from './relay.js';
@@ -463,6 +463,27 @@ function printResponder(res: ServerResponse, route: string, ctx: PrintAnswerCont
   };
 }
 
+/**
+ * The failover fields of a `/print` answer (KITCHEN_FAILOVER_CONTRACT.md §4.1). Empty for a job
+ * that had no backup, so such an answer is byte-for-byte what it was before failover existed.
+ */
+function failoverAnswer(job: JobRecord | undefined): Record<string, unknown> {
+  if (!job) return {};
+  const result = job.result;
+  const several = (job.targets?.length ?? 0) >= 2;
+  if (!several && result?.failed_over === undefined) return {};
+  const printedOn = job.printed_on ?? result?.printed_on;
+  const used = job.printer_id_used ?? result?.printer_id_used;
+  const address = printedOn && several ? targetAddress(job.printer) : undefined;
+  return {
+    ...(printedOn ? { printed_on: printedOn } : {}),
+    ...(used ? { printer_id_used: used } : {}),
+    ...(address ? { target_used: address } : {}),
+    failed_over: job.failed_over ?? result?.failed_over ?? false,
+    ...(job.attempt_log ? { attempt_log: job.attempt_log } : {}),
+  };
+}
+
 async function handleLegacyPrint(res: ServerResponse, body: unknown): Promise<void> {
   const ctx: PrintAnswerContext = {};
   const answer = printResponder(res, '/print', ctx);
@@ -509,10 +530,18 @@ async function handleLegacyPrint(res: ServerResponse, body: unknown): Promise<vo
     return;
   }
 
+  // Backup printers (KITCHEN_FAILOVER_CONTRACT.md §4.1). A malformed field is a 400; an entry that
+  // is well-formed but unusable is dropped inside `prepare` with a log line.
+  const fallback = parseFallback(raw.fallback);
+  if (!fallback.ok) {
+    answer(400, { ok: false, reason: 'invalid-body', errors: [fallback.error] });
+    return;
+  }
+
   const prepared = prepare(
     printerId
-      ? { printer_id: printerId, payload_base64: raw.payload_base64 }
-      : { target: { ip: raw.ip as string, port: raw.port as number }, payload_base64: raw.payload_base64 }
+      ? { printer_id: printerId, payload_base64: raw.payload_base64, fallback: fallback.entries }
+      : { target: { ip: raw.ip as string, port: raw.port as number }, payload_base64: raw.payload_base64, fallback: fallback.entries }
   );
   if (!prepared.ok) {
     answer(prepared.status === 413 ? 413 : 400, { ok: false, reason: prepared.reason, errors: prepared.errors });
@@ -531,6 +560,15 @@ async function handleLegacyPrint(res: ServerResponse, body: unknown): Promise<vo
     retry_window_ms: SYNC_RETRY_WINDOW_MS,
     connect_window_ms: SYNC_CONNECT_WINDOW_MS,
     connect_stagger_ms: SYNC_CONNECT_STAGGER_MS,
+    /*
+     * With a backup the primary gets ONE attempt (contract §4.1), and the connect window is
+     * shared between the targets (`sendOptionsFor`): a primary that refuses hands the backup
+     * nearly all 7 s, one that never answers is cut at ~3.5 s and the backup gets the rest. The
+     * retry window then only applies to the backup.
+     */
+    ...(prepared.fallbacks.length > 0
+      ? { fallbacks: prepared.fallbacks.map((f) => ({ printer: f.printer, payload: f.payload })), quick_try: 1 }
+      : {}),
   });
   ctx.job = submission.job;
 
@@ -540,7 +578,7 @@ async function handleLegacyPrint(res: ServerResponse, body: unknown): Promise<vo
   if (submission.deduplicated && submission.job.result) {
     const prior = submission.job.result;
     if (prior.ok) {
-      answer(200, { ok: true, deduplicated: true });
+      answer(200, { ok: true, deduplicated: true, ...failoverAnswer(submission.job) });
     } else {
       answer(502, {
         ok: false,
@@ -548,6 +586,7 @@ async function handleLegacyPrint(res: ServerResponse, body: unknown): Promise<vo
         printed_certainty: prior.printed_certainty,
         detail: prior.detail,
         deduplicated: true,
+        ...failoverAnswer(submission.job),
       });
     }
     return;
@@ -572,12 +611,13 @@ async function handleLegacyPrint(res: ServerResponse, body: unknown): Promise<vo
       detail: neverStarted
         ? `the printer queue did not reach this job within ${SYNC_PRINT_TIMEOUT_MS}ms`
         : `the job was still printing after ${SYNC_PRINT_TIMEOUT_MS}ms`,
+      ...failoverAnswer(submission.job),
     });
     return;
   }
 
   if (outcome.result?.ok) {
-    answer(200, { ok: true });
+    answer(200, { ok: true, ...failoverAnswer(outcome) });
     return;
   }
 
@@ -588,6 +628,7 @@ async function handleLegacyPrint(res: ServerResponse, body: unknown): Promise<vo
     reason: outcome.result?.reason === 'connect-timeout' ? 'timeout' : outcome.result?.reason,
     printed_certainty: outcome.result?.printed_certainty,
     detail: outcome.result?.detail,
+    ...failoverAnswer(outcome),
   });
 }
 
@@ -619,7 +660,14 @@ async function handleSubmitJob(res: ServerResponse, body: unknown): Promise<void
     return;
   }
 
+  const fallback = parseFallback(raw.fallback);
+  if (!fallback.ok) {
+    answer(400, { ok: false, reason: 'invalid-body', errors: [fallback.error] });
+    return;
+  }
+
   const request: JobRequest = {
+    fallback: fallback.entries,
     job_id: typeof raw.job_id === 'string' ? raw.job_id : undefined,
     printer_id: typeof raw.printer_id === 'string' ? raw.printer_id : undefined,
     target,
@@ -645,6 +693,9 @@ async function handleSubmitJob(res: ServerResponse, body: unknown): Promise<void
       payload: prepared.payload,
       copies: prepared.copies,
       ttl_s: prepared.ttl_s,
+      ...(prepared.fallbacks.length > 0
+        ? { fallbacks: prepared.fallbacks.map((f) => ({ printer: f.printer, payload: f.payload })) }
+        : {}),
       // 202 below means "this will survive a crash". If the spool cannot be written, say so
       // rather than accept a job that a restart would silently lose.
       requireDurable: true,
@@ -1179,6 +1230,9 @@ export function createBridgeServer(): Server {
         relay: relayStatus(),
         printers: registry.printers.length,
         queue: queue().pending(),
+        // Additive: what this Bridge understands beyond the base contract. `fallback-v1` = `/print`,
+        // `/jobs` and the LAN API take backup printers and fail over (KITCHEN_FAILOVER_CONTRACT.md).
+        features: ['fallback-v1'],
         // Additive (1.15.1): healthy | cloud_offline | recovering | degraded, and the evidence for
         // it — when it started, why the last run ended, whether the cloud link is being repaired,
         // which printers are not answering, when paper last came out. Memory reads only.

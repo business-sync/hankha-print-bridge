@@ -464,6 +464,8 @@ function runService(): void {
     diagnostics = startDiagnostics();
     keepWarm = startKeepWarm();
     registerHealthSources({ reach: (id) => keepWarm?.reach(id) ?? { reachable: null, last_ok_at: null, checked_at: null } });
+    // The failover's known-down skip and failback read the same sightings (contract §2).
+    queue().setReachSource((id) => keepWarm?.reach(id) ?? { reachable: null, last_ok_at: null, checked_at: null });
     // The cloud gets the state, not the error text: `last_error` is whatever a failed fetch said
     // and can carry an address. It stays on the till's own /health, where an operator reads it.
     setHeartbeatHealth(() => {
