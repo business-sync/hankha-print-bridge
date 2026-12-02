@@ -1,11 +1,11 @@
 import { loadState, saveState, type RelayState } from './identity.js';
 import { containerSuspect, DEFAULT_PRINTER_PORT, localInterfaces, runScan } from './lan.js';
-import { renderJobDocument, resolveRelayPrinter } from './jobs.js';
+import { logFallbackDropped, renderJobDocument, resolveRelayPrinter } from './jobs.js';
 import { activeLanKeys, applyRelayLanKeys, backendAcceptsPinMismatch } from './lan-keys.js';
 import { lanReport } from './lan-server.js';
 import { errorCode, log, LogGate, redactUrl } from './log.js';
-import { DEDUPE_KEY, queue, type JobResult } from './queue.js';
-import { loadRegistry } from './registry.js';
+import { DEDUPE_KEY, queue, RESULT_ATTEMPT_LOG, trimAttemptLog, type FallbackInput, type JobResult } from './queue.js';
+import { loadRegistry, type PrinterRecord } from './registry.js';
 import { relayFetch } from './relay-fetch.js';
 import { connectWebSocket, WebSocketHandshakeError } from './relay-socket.js';
 import { BRIDGE_VERSION, RUNTIME } from './version.js';
@@ -146,6 +146,13 @@ type Work =
         payload_sha256: string;
         attempt: number;
         claim_expires_at: string;
+        /**
+         * One backup on this same Bridge (KITCHEN_FAILOVER_CONTRACT.md §4.4), by registry id or by
+         * address, resolved exactly as the primary is. Absent from every frame an older backend sends.
+         */
+        fallback_printer_id?: string | null;
+        fallback_target_ip?: string | null;
+        fallback_target_port?: number | null;
       };
     }
   | { type: 'scan'; command_id: string; port: number };
@@ -562,8 +569,46 @@ export function wireResult(result: JobResult): Omit<JobResult, 'confirmed' | 're
   const { confirmed: _confirmed, readback: _readback, ...rest } = result;
   void _confirmed;
   void _readback;
+  // The contract's cap (§4.4); the queue already trims, this guards an outbox entry from elsewhere.
+  if (rest.attempt_log && rest.attempt_log.length > RESULT_ATTEMPT_LOG) {
+    rest.attempt_log = trimAttemptLog(rest.attempt_log, RESULT_ATTEMPT_LOG);
+  }
   if (rest.reason === ('printer-fault' as string)) return { ...rest, reason: 'spooler-error' };
   return rest;
+}
+
+/**
+ * The frame's backup, resolved and rendered like the primary. Unusable = dropped with a log line:
+ * the primary is still worth printing on, and the server only learns of it from `failed_over`.
+ */
+export function relayFallbacks(
+  job: Extract<Work, { type: 'print' }>['job'],
+  primary: PrinterRecord,
+  payload: Buffer,
+): FallbackInput[] {
+  const id = typeof job.fallback_printer_id === 'string' && job.fallback_printer_id ? job.fallback_printer_id : undefined;
+  const ip = typeof job.fallback_target_ip === 'string' && job.fallback_target_ip ? job.fallback_target_ip : null;
+  if (!id && !ip) return [];
+  const spec = { printer_id: id, target_ip: ip, target_port: job.fallback_target_port ?? DEFAULT_PRINTER_PORT };
+  const resolved = resolveRelayPrinter(loadRegistry(), spec);
+  if ('error' in resolved) {
+    logFallbackDropped('relay', spec, resolved.error, { job_id: job.job_id });
+    return [];
+  }
+  const keyedById = Boolean(job.dedupe_key) && id !== undefined && resolved.id === id;
+  if (job.document !== undefined && job.document !== null) {
+    const rendered = renderJobDocument(job.document, resolved);
+    if (!rendered.ok) {
+      logFallbackDropped('relay', spec, `the document does not render on it (${rendered.errors.slice(0, 2).join('; ')})`, { job_id: job.job_id });
+      return [];
+    }
+    return [{ printer: resolved, payload: rendered.payload, ...(keyedById ? { registry_id: true } : {}) }];
+  }
+  if (resolved.language !== primary.language) {
+    logFallbackDropped('relay', spec, `it speaks ${resolved.language}, and these bytes were built for ${primary.language}`, { job_id: job.job_id });
+    return [];
+  }
+  return [{ printer: resolved, payload, ...(keyedById ? { registry_id: true } : {}) }];
 }
 
 async function postResult(base: string, token: string, jobId: string, result: JobResult): Promise<number> {
@@ -780,12 +825,14 @@ export async function handlePrint(base: string, token: string, work: Extract<Wor
     return;
   }
 
+  const fallbacks = relayFallbacks(job, printer, payload);
   const submission = queue().submit({
     job_id: job.job_id,
     source: 'relay',
     printer,
     payload,
     ttl_s,
+    ...(fallbacks.length > 0 ? { fallbacks } : {}),
     // Only a keyed job takes part in the LAN API's dedupe, and only then is its printer looked up
     // again on each attempt — a job without a key is handled exactly as it was before M5.
     ...(job.dedupe_key

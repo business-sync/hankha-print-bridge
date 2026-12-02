@@ -152,6 +152,22 @@ export interface LanJobStatus {
    * `printer-status.ts` and LAN_WIRE_CONTRACT.md section 4.
    */
   readback?: ReadbackSummary;
+  /** KITCHEN_FAILOVER_CONTRACT.md §4.3: only for a job that had a backup. */
+  printed_on?: 'primary' | 'backup';
+  printer_id_used?: string;
+  failed_over?: boolean;
+}
+
+/** The failover fields of a status entry, present only for a job that had a backup. */
+function failoverFields(job: JobRecord): Pick<LanJobStatus, 'printed_on' | 'printer_id_used' | 'failed_over'> {
+  const printedOn = job.printed_on ?? job.result?.printed_on;
+  const used = job.printer_id_used ?? job.result?.printer_id_used;
+  const failedOver = job.failed_over ?? job.result?.failed_over;
+  return {
+    ...(printedOn ? { printed_on: printedOn } : {}),
+    ...(used ? { printer_id_used: used } : {}),
+    ...(failedOver !== undefined ? { failed_over: failedOver } : {}),
+  };
 }
 
 /**
@@ -163,6 +179,12 @@ export interface LanJobStatus {
  */
 export function lanStatusOf(key: string, job: JobRecord | null): LanJobStatus {
   if (!job) return { dedupe_key: key, state: 'unseen', certainty: 'none' };
+  const status = lanStateOf(key, job);
+  const failover = failoverFields(job);
+  return Object.keys(failover).length > 0 ? { ...status, ...failover } : status;
+}
+
+function lanStateOf(key: string, job: JobRecord): LanJobStatus {
   const detail = job.result ? (job.result.detail ?? job.result.reason) : undefined;
   const error = detail ? { error: detail } : {};
   switch (job.status) {
@@ -355,6 +377,7 @@ interface JobBody {
   dots_per_line: number;
   expires_in_s: number;
   reprint_of?: string;
+  fallback_printer_ids?: string[];
 }
 
 function validateJobBody(value: unknown): { ok: true; body: JobBody } | { ok: false; errors: string[] } {
@@ -389,6 +412,15 @@ function validateJobBody(value: unknown): { ok: true; body: JobBody } | { ok: fa
   if (v.reprint_of !== undefined && (typeof v.reprint_of !== 'string' || !DEDUPE_KEY.test(v.reprint_of))) {
     errors.push('reprint_of must be a dedupe_key');
   }
+  // Backups by registry id only, like the primary (KITCHEN_FAILOVER_CONTRACT.md §4.3).
+  if (
+    v.fallback_printer_ids !== undefined &&
+    (!Array.isArray(v.fallback_printer_ids) ||
+      v.fallback_printer_ids.length > 2 ||
+      v.fallback_printer_ids.some((id) => typeof id !== 'string' || id.length === 0 || id.length > 64))
+  ) {
+    errors.push('fallback_printer_ids must be at most 2 registry printer ids');
+  }
   if (errors.length > 0) return { ok: false, errors };
   return {
     ok: true,
@@ -400,6 +432,9 @@ function validateJobBody(value: unknown): { ok: true; body: JobBody } | { ok: fa
       dots_per_line: v.dots_per_line as number,
       expires_in_s: v.expires_in_s as number,
       ...(v.reprint_of !== undefined ? { reprint_of: v.reprint_of as string } : {}),
+      ...(Array.isArray(v.fallback_printer_ids) && v.fallback_printer_ids.length > 0
+        ? { fallback_printer_ids: v.fallback_printer_ids as string[] }
+        : {}),
     },
   };
 }
@@ -483,9 +518,12 @@ export function createLanServer(deps: LanServerDeps): LanHttpServer {
       document: body.document,
       dots_per_line: body.dots_per_line,
       expires_in_s: body.expires_in_s,
+      ...(body.fallback_printer_ids ? { fallback_printer_ids: body.fallback_printer_ids } : {}),
     });
     if (!prepared.ok) {
       return reject(prepared.status, prepared.reason, {
+        // KITCHEN_FAILOVER_CONTRACT.md §4.3 names this one `error`; every LAN refusal says `reason`.
+        ...(prepared.reason === 'unknown_fallback_printer' ? { error: prepared.reason } : {}),
         ...(prepared.errors ? { errors: prepared.errors } : {}),
         ...(prepared.expected !== undefined ? { expected: prepared.expected } : {}),
       });
@@ -502,6 +540,14 @@ export function createLanServer(deps: LanServerDeps): LanHttpServer {
         ttl_s: prepared.ttl_s,
         registry_id: true,
         ...(prepared.rendered_dots !== undefined ? { rendered_dots: prepared.rendered_dots } : {}),
+        ...(prepared.fallbacks.length > 0
+          ? {
+              fallbacks: prepared.fallbacks.map((f) => ({
+                printer: f.printer, payload: f.payload, registry_id: true,
+                ...(f.rendered_dots !== undefined ? { rendered_dots: f.rendered_dots } : {}),
+              })),
+            }
+          : {}),
         // 202 means "this survives a crash". `submit` has fsynced the spool file by the time it
         // returns; if the write fails it throws, and the answer is 507, never a false 202.
         requireDurable: true,
@@ -520,6 +566,7 @@ export function createLanServer(deps: LanServerDeps): LanHttpServer {
       event: 'lan.accepted', dedupe_key: body.dedupe_key, job_id: job.job_id, printer_id: prepared.printer.id,
       job_type: body.job_type, terminal_id: auth.ticket.terminal_id, deduplicated: submission.deduplicated,
       reprint_of: body.reprint_of,
+      ...(job.targets ? { fallback_printer_ids: job.targets.slice(1).map((t) => t.printer.id), target_index: job.target_index } : {}),
     });
     return jsonReply(202, {
       job: jobEnvelope(job, body.dedupe_key),

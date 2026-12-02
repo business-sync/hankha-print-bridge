@@ -36,6 +36,7 @@ import { backoffMs } from './backoff.js';
 import { appendFileDurable, writeFileDurable } from './durable-fs.js';
 import { stateDir } from './identity.js';
 import { SAFE_JOB_ID, isSafeJobId } from './job-id.js';
+import type { PrinterReach } from './keepwarm.js';
 import { KeyedRing, type KeyedEntry } from './keyed-ring.js';
 import { DEFAULT_PRINTER_PORT, type PrintOutcome, type PrintedCertainty } from './lan.js';
 import { log } from './log.js';
@@ -84,6 +85,49 @@ export interface JobResult {
    * to a later claim of the same job. Absent for local jobs.
    */
   attempt?: number;
+  /*
+   * Failover (contract §3). Set ONLY on a job that had a backup target, so a single-target job's
+   * result — and therefore everything the rings, the outbox and every response carry — stays
+   * byte-identical to what it was before failover existed.
+   */
+  /** Which target took the bytes: `primary` (index 0) or `backup` (any later index). Only on ok. */
+  printed_on?: PrintedOn;
+  /** The registry id (or `net:ip:port`) of the printer that printed. Only on ok. */
+  printer_id_used?: string;
+  /** The job left its primary: after failures on it, or because it was known to be down. */
+  failed_over?: boolean;
+  /** Relay jobs only, at most `RESULT_ATTEMPT_LOG` entries: the server records it on the job. */
+  attempt_log?: AttemptEntry[];
+}
+
+export type PrintedOn = 'primary' | 'backup';
+
+/** One try on one target, as KITCHEN_FAILOVER_CONTRACT.md §4.2 defines it. */
+export interface AttemptEntry {
+  target_index: number;
+  printer_id: string;
+  /** `net:ip:port` for a network printer, else the registry id (`laneKeyOf`). */
+  lane: string;
+  /** ISO start time. */
+  at: string;
+  ok: boolean;
+  reason?: string;
+  certainty?: 'none' | 'unknown';
+  /** A known-down skip: this target was never dialled. */
+  skipped?: boolean;
+  duration_ms?: number;
+}
+
+/** One destination of a job that may fail over. */
+export interface FailoverTarget {
+  /** A snapshot, refreshed by the per-target registry re-resolve. */
+  printer: PrinterRecord;
+  /** This target was named by registry id and is looked up again before each attempt. */
+  registry_id?: boolean;
+  /** The line width this target's bytes were rendered for (registry re-resolve refuses a change). */
+  rendered_dots?: number;
+  /** Only when this target's bytes differ from the job's own (a document rendered for its head). */
+  payload_base64?: string;
 }
 
 export interface JobRecord {
@@ -150,6 +194,26 @@ export interface JobRecord {
   /** The line width the payload was rendered for. A registry job refuses a printer that has since changed. */
   rendered_dots?: number;
   result?: JobResult;
+  /*
+   * Failover state (KITCHEN_FAILOVER_CONTRACT.md §2). Present only on a job submitted with at least
+   * one usable backup, so a job without one is spooled exactly as before and an old spool file
+   * loads as a single-target job. `printer` (and `registry_id`/`rendered_dots`) always describe the
+   * CURRENT target, which is why every pre-failover code path keeps working unchanged.
+   */
+  /** `[primary, ...fallbacks]`, at most 3, de-duplicated by lane. */
+  targets?: FailoverTarget[];
+  /** Which entry of `targets` is current (or was last used). Never decreases. */
+  target_index?: number;
+  attempt_log?: AttemptEntry[];
+  failed_over?: boolean;
+  printed_on?: PrintedOn;
+  printer_id_used?: string;
+  /** Attempts on the CURRENT target; the retry policy of the last target counts these. */
+  target_attempts?: number;
+  /** When the first attempt on the primary started: the 3 s quick-try budget runs from here. */
+  primary_started_at?: string;
+  /** Attempts the primary gets before the job moves on (2; 1 for the synchronous `/print`). */
+  quick_try?: number;
 }
 
 /** What identifies a job: the terminal's key when it sent one, otherwise the id it was given. */
@@ -174,11 +238,31 @@ export function laneKeyOf(printer: PrinterRecord): string {
 }
 
 /** The wire view — the same record without a megabyte of base64. */
-export type JobView = Omit<JobRecord, 'payload_base64' | 'printer'> & {
+export type JobView = Omit<
+  JobRecord,
+  'payload_base64' | 'printer' | 'targets' | 'target_attempts' | 'primary_started_at' | 'quick_try'
+> & {
   printer_id: string;
   printer_name: string;
   transport: string;
+  /** KITCHEN_FAILOVER_CONTRACT.md §4.2. A single-target job reports itself as one target. */
+  targets: TargetView[];
+  target_index: number;
+  attempt_log: AttemptEntry[];
+  failed_over: boolean;
+  printed_on?: PrintedOn;
+  phase: JobPhase;
 };
+
+export interface TargetView {
+  printer_id: string;
+  name?: string;
+  address?: string;
+  port?: number;
+}
+
+export type JobPhase =
+  | 'queued' | 'printing' | 'retrying' | 'redirected' | 'completed' | 'failed' | 'failed_all' | 'needs_check';
 
 export interface SubmitInput {
   job_id?: string;
@@ -207,6 +291,21 @@ export interface SubmitInput {
   /** Sets `connect_until` this many ms from now. */
   connect_window_ms?: number;
   connect_stagger_ms?: number;
+  /**
+   * Backup targets, in order (KITCHEN_FAILOVER_CONTRACT.md §2). At most two are kept; one that
+   * shares a lane with an earlier target collapses into it. Absent or empty: today's behaviour.
+   */
+  fallbacks?: FallbackInput[];
+  /** Attempts the primary gets before failing over. Default 2; the synchronous `/print` uses 1. */
+  quick_try?: number;
+}
+
+export interface FallbackInput {
+  printer: PrinterRecord;
+  registry_id?: boolean;
+  rendered_dots?: number;
+  /** This target's own bytes, when they differ from `SubmitInput.payload`. */
+  payload?: Buffer;
 }
 
 export interface Submission {
@@ -260,6 +359,10 @@ export interface QueueOptions {
   readStatus?: (printer: PrinterRecord) => Promise<StatusReading>;
   /** Timeouts for the default status reader. */
   statusRead?: StatusReadOptions;
+  /** What keep-warm last saw of a printer, for the known-down skip. See `setReachSource`. */
+  reach?: (printerId: string) => PrinterReach;
+  /** The primary's quick-try time budget (default `PRIMARY_QUICK_TRY_MS`). Overridden in tests. */
+  primaryQuickTryMs?: number;
 }
 
 // Job ids become filenames; see `job-id.ts` for why they are constrained.
@@ -284,11 +387,61 @@ function envInt(name: string, fallback: number, min: number, max: number): numbe
 /** The shortest connect a job is ever given, even once its window has run out. */
 const MIN_CONNECT_MS = 250;
 
+/*
+ * Failover budgets (KITCHEN_FAILOVER_CONTRACT.md §2).
+ *
+ * The primary gets PRIMARY_QUICK_TRY attempts, or PRIMARY_QUICK_TRY_MS from its first attempt,
+ * whichever is spent first; a middle target gets one attempt; the last target gets the job's normal
+ * retry policy. So a dead primary holds its lane for one budget per job, not for the job's TTL.
+ */
+export const PRIMARY_QUICK_TRY = 2;
+export const PRIMARY_QUICK_TRY_MS = 3_000;
+export const MAX_TARGETS = 3;
+/** The connect limit of a durable job's attempt on a target that still has a backup after it. */
+export const FAILOVER_CONNECT_MS = 3_500;
+/** How long an "unreachable" sighting keeps a target known-down (unless an ok has been seen since). */
+export const KNOWN_DOWN_FRESH_MS = 60_000;
+/** Attempt-log entries kept on a job; the first few and the latest survive a long retry run. */
+const ATTEMPT_LOG_LIMIT = 20;
+const ATTEMPT_LOG_HEAD = 5;
+/** Attempt-log entries in a relay result (contract §4.4). */
+export const RESULT_ATTEMPT_LOG = 10;
+
+/** A job that may fail over: it has at least one backup. */
+function isMulti(job: Pick<JobRecord, 'targets'>): boolean {
+  return (job.targets?.length ?? 0) >= 2;
+}
+
+/** The first few attempts and the latest ones, `max` in all. */
+export function trimAttemptLog(entries: AttemptEntry[], max: number, head = Math.min(3, max)): AttemptEntry[] {
+  if (entries.length <= max) return entries;
+  return [...entries.slice(0, head), ...entries.slice(entries.length - (max - head))];
+}
+
 function sendOptionsFor(job: JobRecord): SendOptions | undefined {
   let limit = job.connect_timeout_ms;
   if (job.connect_until) {
-    const left = Date.parse(job.connect_until) - Date.now();
+    let left = Date.parse(job.connect_until) - Date.now();
+    /*
+     * A caller-held window shared by several targets. Giving the primary the whole of it would
+     * leave the backup nothing, so each target that still has a successor gets an equal share of
+     * what is left: with one backup in the 8 s `/print` that is ~3.5 s for the primary — still past
+     * Windows' first SYN retransmit at 3 s — and everything the primary did not use for the
+     * backup. A primary that refuses at once hands the backup nearly the whole window.
+     */
+    if (isMulti(job)) {
+      const remaining = (job.targets?.length ?? 1) - (job.target_index ?? 0);
+      if (remaining > 1) left = left / remaining;
+    }
     limit = Math.max(MIN_CONNECT_MS, Math.min(limit ?? Number.POSITIVE_INFINITY, left));
+  } else if (isMulti(job) && (job.target_index ?? 0) < (job.targets?.length ?? 1) - 1) {
+    /*
+     * A durable job with a backup still to try: a target that does not answer a connect within
+     * FAILOVER_CONNECT_MS is not worth the driver's full 5 s while a ticket waits — that is past
+     * Windows' first SYN retransmit (3 s), when a sleeping printer answers, and one such attempt
+     * already spends the primary's 3 s quick-try budget.
+     */
+    limit = Math.min(limit ?? FAILOVER_CONNECT_MS, FAILOVER_CONNECT_MS);
   }
   if (limit === undefined && !job.connect_stagger_ms) return undefined;
   return {
@@ -334,6 +487,16 @@ export class PrintQueue {
   private loaded = false;
   private readonly sleepers = new Set<() => void>();
   private lastActivity = 0;
+  /**
+   * What this queue itself last saw of each lane, for the known-down skip: when a send to it last
+   * failed with nothing printed, and when one last went through. Memory only, one entry per lane.
+   */
+  private readonly laneSeen = new Map<string, { ok_at: number; down_at: number }>();
+  /** Keep-warm's view of each printer, when the process wired one in. */
+  private reachSource: ((printerId: string) => PrinterReach) | null;
+  /** Primary lanes that jobs were steered away from; the first job back on one logs a failback. */
+  private readonly skippedLanes = new Set<string>();
+  private readonly primaryQuickTryMs: number;
 
   /**
    * Outcomes of relay jobs the server has not acknowledged yet. Written when a job settles, so a
@@ -353,6 +516,8 @@ export class PrintQueue {
     this.maxAttempts = options.maxAttempts ?? envInt('PRINT_BRIDGE_MAX_ATTEMPTS', DEFAULT_MAX_ATTEMPTS, 1, 10);
     this.sendTimeoutMs = options.sendTimeoutMs ?? envInt('PRINT_BRIDGE_SEND_TIMEOUT_MS', DEFAULT_SEND_TIMEOUT_MS, 1000, 120_000);
     this.watchdogGraceMs = options.watchdogGraceMs ?? DEFAULT_WATCHDOG_GRACE_MS;
+    this.reachSource = options.reach ?? null;
+    this.primaryQuickTryMs = options.primaryQuickTryMs ?? PRIMARY_QUICK_TRY_MS;
     this.sender =
       options.send ??
       ((printer, bytes, timeoutMs, sendOptions) =>
@@ -442,6 +607,12 @@ export class PrintQueue {
 
         if (job.status === 'printing') {
           interrupted += 1;
+          if (isMulti(job)) {
+            this.pushAttempt(job, {
+              target_index: job.target_index ?? 0, printer_id: job.printer.id, lane: laneKeyOf(job.printer),
+              at: job.updated_at, ok: false, reason: 'write-timeout', certainty: 'unknown',
+            });
+          }
           job.status = 'failed';
           job.result = {
             ok: false,
@@ -691,6 +862,9 @@ export class PrintQueue {
         persistent: false,
         keyed: true,
         result: remembered,
+        ...(remembered.printed_on ? { printed_on: remembered.printed_on } : {}),
+        ...(remembered.printer_id_used ? { printer_id_used: remembered.printer_id_used } : {}),
+        ...(remembered.failed_over !== undefined ? { failed_over: remembered.failed_over } : {}),
       };
       return { job: replay, settled: Promise.resolve(replay), deduplicated: true };
     }
@@ -724,6 +898,7 @@ export class PrintQueue {
         : {}),
       ...(input.connect_stagger_ms ? { connect_stagger_ms: input.connect_stagger_ms } : {}),
     };
+    this.attachTargets(job, input);
 
     const spooled = this.persist(job);
     if (!spooled.ok && input.requireDurable) {
@@ -739,10 +914,163 @@ export class PrintQueue {
       transport: job.printer.transport, bytes: input.payload.length, copies: job.copies,
       address: job.printer.address ? `${job.printer.address}:${job.printer.port ?? ''}` : undefined,
       lane_depth: this.laneFor(job).length,
+      ...(job.targets ? { targets: job.targets.map((t) => t.printer.id), target_index: job.target_index } : {}),
     });
     this.kick(laneKeyOf(job.printer));
 
     return { job, settled: this.waitFor(job), deduplicated: false };
+  }
+
+  /**
+   * Give a new job its backup targets, and start it past a primary that is known to be down.
+   *
+   * Nothing happens without at least one usable backup: a job with no `fallbacks` (or whose
+   * fallbacks all collapse into the primary's lane) keeps no failover fields at all, so it is
+   * spooled, remembered and answered exactly as before.
+   */
+  private attachTargets(job: JobRecord, input: SubmitInput): void {
+    if (!input.fallbacks || input.fallbacks.length === 0) return;
+    const targets: FailoverTarget[] = [{
+      printer: job.printer,
+      ...(job.registry_id ? { registry_id: true } : {}),
+      ...(job.rendered_dots !== undefined ? { rendered_dots: job.rendered_dots } : {}),
+    }];
+    const lanes = new Set([laneKeyOf(job.printer)]);
+    for (const fallback of input.fallbacks) {
+      const lane = laneKeyOf(fallback.printer);
+      if (lanes.has(lane) || targets.length >= MAX_TARGETS) {
+        log.info(`queue: job ${job.job_id} ignores backup ${fallback.printer.id} — ${lanes.has(lane) ? 'it is the same printer as an earlier target' : `at most ${MAX_TARGETS} targets`}`, {
+          event: 'queue.fallback_dropped', job_id: job.job_id, printer_id: fallback.printer.id, lane,
+          reason: lanes.has(lane) ? 'same-lane' : 'too-many',
+        });
+        continue;
+      }
+      lanes.add(lane);
+      const bytes = fallback.payload?.toString('base64');
+      targets.push({
+        printer: fallback.printer,
+        ...(fallback.registry_id ? { registry_id: true } : {}),
+        ...(fallback.rendered_dots !== undefined ? { rendered_dots: fallback.rendered_dots } : {}),
+        ...(bytes !== undefined && bytes !== job.payload_base64 ? { payload_base64: bytes } : {}),
+      });
+    }
+    if (targets.length < 2) return;
+    job.targets = targets;
+    job.target_index = 0;
+    job.attempt_log = [];
+    job.failed_over = false;
+    job.target_attempts = 0;
+    job.quick_try = Math.max(1, Math.min(PRIMARY_QUICK_TRY, input.quick_try ?? PRIMARY_QUICK_TRY));
+
+    const start = this.preferredStart(job);
+    if (start > 0) this.skipTo(job, start);
+    else if (!this.isKnownDown(job.printer)) this.noteFailback(job, laneKeyOf(job.printer));
+  }
+
+  /**
+   * The first target not known to be down, or 0 when every one of them is (then the primary is
+   * tried as normal — a stale sighting must never leave a job with nowhere to go).
+   */
+  private preferredStart(job: JobRecord): number {
+    const targets = job.targets ?? [];
+    if (!this.isKnownDown(targets[0]?.printer)) return 0;
+    for (let i = 1; i < targets.length; i++) {
+      if (!this.isKnownDown(targets[i]?.printer)) return i;
+    }
+    return 0;
+  }
+
+  /**
+   * Whether a printer is known to be down: an "unreachable" sighting within the last minute, by
+   * keep-warm or by a send of this queue, and no ok seen since. Never-probed is not down.
+   */
+  isKnownDown(printer: PrinterRecord | undefined): boolean {
+    if (!printer) return false;
+    let downAt = 0;
+    let okAt = 0;
+    const seen = this.laneSeen.get(laneKeyOf(printer));
+    if (seen) {
+      downAt = seen.down_at;
+      okAt = seen.ok_at;
+    }
+    const reach = this.reachSource?.(printer.id);
+    if (reach?.checked_at) {
+      const at = Date.parse(reach.checked_at);
+      if (reach.reachable === false) downAt = Math.max(downAt, at);
+      else if (reach.reachable === true) okAt = Math.max(okAt, at);
+    }
+    if (reach?.last_ok_at) okAt = Math.max(okAt, Date.parse(reach.last_ok_at));
+    const printed = this.lastOk.get(printer.id);
+    if (printed) okAt = Math.max(okAt, Date.parse(printed));
+    return downAt > 0 && Date.now() - downAt <= KNOWN_DOWN_FRESH_MS && okAt < downAt;
+  }
+
+  /** Wire keep-warm's per-printer reach into the known-down skip. */
+  setReachSource(reach: ((printerId: string) => PrinterReach) | null): void {
+    this.reachSource = reach;
+  }
+
+  private noteLane(printer: PrinterRecord, ok: boolean): void {
+    const key = laneKeyOf(printer);
+    const seen = this.laneSeen.get(key) ?? { ok_at: 0, down_at: 0 };
+    if (ok) seen.ok_at = Date.now();
+    else seen.down_at = Date.now();
+    this.laneSeen.set(key, seen);
+    if (ok && this.skippedLanes.has(key)) {
+      this.skippedLanes.delete(key);
+      log.info(`queue: printer ${printer.id} printed again — new jobs start on it again`, {
+        event: 'queue.failback', printer_id: printer.id, lane: key, via: 'print',
+      });
+    }
+  }
+
+  /** A job starting on a primary that jobs were steered away from: the primary is preferred again. */
+  private noteFailback(job: JobRecord, lane: string): void {
+    if (!this.skippedLanes.delete(lane)) return;
+    log.info(`queue: printer ${job.printer.id} is no longer known to be down — job ${job.job_id} starts on it`, {
+      event: 'queue.failback', job_id: job.job_id, printer_id: job.printer.id, lane, via: 'reach',
+    });
+  }
+
+  private pushAttempt(job: JobRecord, entry: AttemptEntry): void {
+    const entries = job.attempt_log ?? [];
+    entries.push(entry);
+    while (entries.length > ATTEMPT_LOG_LIMIT) entries.splice(ATTEMPT_LOG_HEAD, 1);
+    job.attempt_log = entries;
+  }
+
+  /** Point the job's CURRENT-target fields (`printer`, `registry_id`, `rendered_dots`) at target `index`. */
+  private useTarget(job: JobRecord, index: number): void {
+    const target = job.targets?.[index];
+    if (!target) return;
+    job.target_index = index;
+    job.printer = target.printer;
+    if (target.registry_id) job.registry_id = true;
+    else delete job.registry_id;
+    if (target.rendered_dots !== undefined) job.rendered_dots = target.rendered_dots;
+    else delete job.rendered_dots;
+    job.target_attempts = 0;
+  }
+
+  /** Start a job at target `start`, recording each skipped target as a known-down skip. */
+  private skipTo(job: JobRecord, start: number): void {
+    const from = job.target_index ?? 0;
+    for (let i = from; i < start; i++) {
+      const skipped = job.targets?.[i]?.printer;
+      if (!skipped) continue;
+      this.pushAttempt(job, {
+        target_index: i, printer_id: skipped.id, lane: laneKeyOf(skipped), at: new Date().toISOString(),
+        ok: false, reason: 'known-down', certainty: 'none', skipped: true,
+      });
+      this.skippedLanes.add(laneKeyOf(skipped));
+    }
+    const primary = job.printer;
+    this.useTarget(job, start);
+    job.failed_over = true;
+    log.warn(`queue: job ${job.job_id} skips ${primary.id} (known to be down) and starts on ${job.printer.id}`, {
+      event: 'queue.known_down_skip', job_id: job.job_id, from_printer_id: primary.id, from_lane: laneKeyOf(primary),
+      to_printer_id: job.printer.id, to_lane: laneKeyOf(job.printer), target_index: start, dedupe_key: job.dedupe_key,
+    });
   }
 
   /** A job as the dedupe-key ring remembers it: enough to answer a status question or a resend. */
@@ -767,6 +1095,9 @@ export class PrintQueue {
       persistent: false,
       keyed: true,
       result: entry.result,
+      ...(entry.result.printed_on ? { printed_on: entry.result.printed_on } : {}),
+      ...(entry.result.printer_id_used ? { printer_id_used: entry.result.printer_id_used } : {}),
+      ...(entry.result.failed_over !== undefined ? { failed_over: entry.result.failed_over } : {}),
     };
   }
 
@@ -923,6 +1254,22 @@ export class PrintQueue {
       return true;
     }
 
+    /*
+     * The known-down skip, again at the moment a waiting job reaches the head of its primary's
+     * lane. Jobs queued behind one that just failed over would otherwise each spend their own
+     * quick-try budget on a printer the queue saw refuse a second ago — a kitchen burst of eight
+     * tickets would reach the backup one budget at a time.
+     */
+    if (isMulti(job) && (job.target_index ?? 0) === 0 && !job.primary_started_at) {
+      const start = this.preferredStart(job);
+      if (start > 0) {
+        const from = laneKeyOf(job.printer);
+        this.skipTo(job, start);
+        this.moveToLane(job, from, 'redirect');
+        return false;
+      }
+    }
+
     if (job.registry_id) {
       const outcome = this.reresolve(job);
       if (outcome === 'settled') return true;
@@ -931,14 +1278,19 @@ export class PrintQueue {
 
     job.status = 'printing';
     job.attempts += 1;
-    job.updated_at = new Date().toISOString();
+    const startedAt = new Date().toISOString();
+    if (isMulti(job)) {
+      job.target_attempts = (job.target_attempts ?? 0) + 1;
+      if ((job.target_index ?? 0) === 0 && !job.primary_started_at) job.primary_started_at = startedAt;
+    }
+    job.updated_at = startedAt;
     this.persist(job);
     log.debug(`queue: job ${job.job_id} sending to ${job.printer.id} (attempt ${job.attempts})`, {
       event: 'queue.attempt', job_id: job.job_id, printer_id: job.printer.id, attempt: job.attempts,
       wait_ms: Date.now() - Date.parse(job.created_at),
     });
 
-    const payload = Buffer.from(job.payload_base64, 'base64');
+    const payload = Buffer.from(job.targets?.[job.target_index ?? 0]?.payload_base64 ?? job.payload_base64, 'base64');
     let outcome: PrintOutcome = { ok: true, duration_ms: 0 };
     let anyCopyPrinted = false;
 
@@ -956,6 +1308,16 @@ export class PrintQueue {
       await this.applyReadback(job);
       if (job.result.ok) job.status = 'done';
       if (job.result.ok) this.lastOk.set(job.printer.id, new Date().toISOString());
+      // The bytes were taken either way, so the printer is reachable; a readback fault is not "down".
+      this.noteLane(job.printer, true);
+      if (isMulti(job)) {
+        this.pushAttempt(job, {
+          target_index: job.target_index ?? 0, printer_id: job.printer.id, lane: laneKeyOf(job.printer), at: startedAt,
+          ok: job.result.ok,
+          ...(job.result.ok ? {} : { reason: job.result.reason, certainty: 'unknown' as const }),
+          duration_ms: Date.now() - Date.parse(startedAt),
+        });
+      }
       // The extra connections are the evidence of a printer that was slow to wake.
       const woke = outcome.connect_attempts
         ? ` (accepted connection ${outcome.connect_attempts} after ${outcome.connected_after_ms}ms)`
@@ -981,6 +1343,15 @@ export class PrintQueue {
       duration_ms: outcome.duration_ms,
     };
 
+    if (certainty === 'none') this.noteLane(job.printer, false);
+    if (isMulti(job)) {
+      this.pushAttempt(job, {
+        target_index: job.target_index ?? 0, printer_id: job.printer.id, lane: laneKeyOf(job.printer), at: startedAt,
+        ok: false, ...(outcome.reason ? { reason: outcome.reason } : {}), certainty,
+        duration_ms: Date.now() - Date.parse(startedAt),
+      });
+    }
+
     const expired = job.expires_at !== null && Date.now() > Date.parse(job.expires_at);
     /*
      * A DEADLINE outranks the attempt count.
@@ -993,7 +1364,10 @@ export class PrintQueue {
      * rest.
      */
     const withinDeadline = job.expires_at !== null && !expired;
-    const wait = backoffMs(job.attempts - 1, 10_000);
+    // A job that has moved to a backup counts that target's attempts, so the last target gets the
+    // full retry budget rather than what the primary left of it. Single-target: `attempts`, as ever.
+    const tries = isMulti(job) ? (job.target_attempts ?? job.attempts) : job.attempts;
+    const wait = backoffMs(tries - 1, 10_000);
     // A caller-held window replaces the attempt count: it already says how long retrying is
     // worth it, and the window is short enough that the count would never bind first.
     const retryUntil = job.retry_until ? Date.parse(job.retry_until) : null;
@@ -1004,7 +1378,18 @@ export class PrintQueue {
       !this.draining &&
       (retryUntil !== null
         ? Date.now() + wait <= retryUntil
-        : job.attempts < this.maxAttempts || withinDeadline);
+        : tries < this.maxAttempts || withinDeadline);
+
+    /*
+     * Failover (KITCHEN_FAILOVER_CONTRACT.md §2), beside the retry gate because it answers the same
+     * question — may this job be sent again? — with "yes, elsewhere". Only for `none`: an `unknown`
+     * failure may have printed, and the backup printing it too is the duplicate this file exists to
+     * prevent. Expiry still wins (the job is worthless), and a job never goes back to an earlier target.
+     */
+    if (isMulti(job) && certainty === 'none' && !expired && this.quickTrySpent(job, mayRetry)) {
+      this.failOver(job, result);
+      return false;
+    }
 
     if (!mayRetry) {
       job.status = 'failed';
@@ -1031,8 +1416,11 @@ export class PrintQueue {
           ? `(attempt ${job.attempts}, until ${job.retry_until})`
           : withinDeadline
             ? `(attempt ${job.attempts}, until ${job.expires_at})`
-            : `(attempt ${job.attempts} of ${this.maxAttempts})`),
-      { event: 'queue.retry', job_id: job.job_id, printer_id: job.printer.id, reason: outcome.reason, attempt: job.attempts, wait_ms: wait }
+            : `(attempt ${tries} of ${this.maxAttempts})`),
+      {
+        event: 'queue.retry', job_id: job.job_id, printer_id: job.printer.id, reason: outcome.reason, attempt: job.attempts, wait_ms: wait,
+        ...(isMulti(job) ? { target_index: job.target_index, target_attempt: tries } : {}),
+      }
     );
     const laneKey = laneKeyOf(job.printer);
     this.backingOff.add(laneKey);
@@ -1045,6 +1433,76 @@ export class PrintQueue {
     // matters — kitchen tickets, numbered receipts — and letting a later job overtake a retrying
     // one would silently reorder them.
     return false;
+  }
+
+  /**
+   * Whether a job that just failed with nothing printed should leave its current target now.
+   *
+   * Never from the last target. From the primary once its quick-try budget is spent — `quick_try`
+   * attempts, or `PRIMARY_QUICK_TRY_MS` since its first attempt there — and from a middle target
+   * after its one attempt. Also whenever the current target would not be retried anyway (a job
+   * whose caller owns the retry policy, or whose window is used up): with a backup still untried,
+   * settling as failed would be giving up early.
+   */
+  private quickTrySpent(job: JobRecord, mayRetryHere: boolean): boolean {
+    const index = job.target_index ?? 0;
+    if (index >= (job.targets?.length ?? 1) - 1) return false;
+    if (!mayRetryHere) return true;
+    if (index > 0) return true;
+    if ((job.target_attempts ?? 0) >= (job.quick_try ?? PRIMARY_QUICK_TRY)) return true;
+    return job.primary_started_at !== undefined && Date.now() - Date.parse(job.primary_started_at) >= this.primaryQuickTryMs;
+  }
+
+  /** Move a job to its next target, at the head of that target's lane, with no backoff. */
+  private failOver(job: JobRecord, result: JobResult): void {
+    const from = job.printer;
+    const fromLane = laneKeyOf(from);
+    this.useTarget(job, (job.target_index ?? 0) + 1);
+    job.failed_over = true;
+    job.status = 'queued';
+    job.result = result;
+    job.updated_at = new Date().toISOString();
+    log.warn(`queue: job ${job.job_id} failed over from ${from.id} (${result.reason}) to ${job.printer.id}`, {
+      event: 'queue.failover', job_id: job.job_id, dedupe_key: job.dedupe_key, source: job.source,
+      from_printer_id: from.id, from_lane: fromLane, to_printer_id: job.printer.id, to_lane: laneKeyOf(job.printer),
+      reason: result.reason, target_index: job.target_index, attempts: job.attempts,
+    });
+    this.moveToLane(job, fromLane, 'redirect');
+  }
+
+  /**
+   * Take a job out of lane `from` and put it into the lane of its (new) current printer, spool it,
+   * and start that lane.
+   *
+   *  - `ordered`: oldest first, as `load()` orders a lane — the registry re-resolve's move.
+   *  - `redirect`: at the head — a failed-over job has already waited its turn once — but behind
+   *    the job on the wire and behind jobs redirected there before it, so tickets that leave one
+   *    dead printer arrive on the backup in the order they were sent.
+   *
+   * Never ahead of a job already on the wire.
+   */
+  private moveToLane(job: JobRecord, from: string, mode: 'ordered' | 'redirect'): void {
+    const after = laneKeyOf(job.printer);
+    const source = this.lanes.get(from);
+    const at = source ? source.indexOf(job) : -1;
+    if (source && at !== -1) source.splice(at, 1);
+    const target = this.lanes.get(after) ?? [];
+    this.lanes.set(after, target);
+    let index = this.running.has(after) ? 1 : 0;
+    if (mode === 'ordered') {
+      while (index < target.length && (target[index]?.created_at ?? '') <= job.created_at) index += 1;
+    } else {
+      while (
+        index < target.length &&
+        ((target[index]?.target_index ?? 0) > 0) &&
+        (target[index]?.created_at ?? '') <= job.created_at
+      ) {
+        index += 1;
+      }
+    }
+    target.splice(Math.min(index, target.length), 0, job);
+    this.persist(job);
+    this.kick(after);
   }
 
   /**
@@ -1062,7 +1520,22 @@ export class PrintQueue {
    */
   private reresolve(job: JobRecord): 'ok' | 'settled' | 'moved' {
     const live = this.resolveLive(job.printer.id);
-    const refuse = (detail: string): 'settled' => {
+    const refuse = (detail: string): 'settled' | 'moved' => {
+      /*
+       * A target that is gone, off, or a different width is a `none` failure FOR THAT TARGET
+       * (contract §2): with a backup left the job moves on to it instead of settling.
+       */
+      if (isMulti(job) && (job.target_index ?? 0) < (job.targets?.length ?? 1) - 1) {
+        this.pushAttempt(job, {
+          target_index: job.target_index ?? 0, printer_id: job.printer.id, lane: laneKeyOf(job.printer),
+          at: new Date().toISOString(), ok: false, reason: 'device-missing', certainty: 'none',
+        });
+        log.warn(`queue: job ${job.job_id} not sent to ${job.printer.id} — ${detail}`, {
+          event: 'queue.reresolve.refused', job_id: job.job_id, printer_id: job.printer.id, dedupe_key: job.dedupe_key,
+        });
+        this.failOver(job, { ok: false, reason: 'device-missing', printed_certainty: 'none', detail });
+        return 'moved';
+      }
       job.status = 'failed';
       job.result = { ok: false, reason: 'device-missing', printed_certainty: 'none', detail };
       log.warn(`queue: job ${job.job_id} not sent — ${detail}`, {
@@ -1082,28 +1555,22 @@ export class PrintQueue {
     const before = laneKeyOf(job.printer);
     const after = laneKeyOf(live);
     job.printer = live;
+    const current = job.targets?.[job.target_index ?? 0];
+    if (current) current.printer = live;
     if (before === after) return 'ok';
 
     log.info(`queue: job ${job.job_id} follows printer '${live.id}' to its new address`, {
       event: 'queue.reresolve.moved', job_id: job.job_id, printer_id: live.id, from: before, to: after,
     });
-    const from = this.lanes.get(before);
-    const at = from ? from.indexOf(job) : -1;
-    if (from && at !== -1) from.splice(at, 1);
-    const target = this.lanes.get(after) ?? [];
-    this.lanes.set(after, target);
     // Oldest first, as `load()` orders a lane — but never ahead of a job already on the wire.
-    let index = this.running.has(after) ? 1 : 0;
-    while (index < target.length && (target[index]?.created_at ?? '') <= job.created_at) index += 1;
-    target.splice(Math.min(index, target.length), 0, job);
-    this.persist(job);
-    this.kick(after);
+    this.moveToLane(job, before, 'ordered');
     return 'moved';
   }
 
   private finish(job: JobRecord): void {
     this.active.delete(jobIdentity(job));
     job.updated_at = new Date().toISOString();
+    this.stampFailover(job);
     this.lastActivity = Date.now();
     /*
      * Order matters, and it is the reverse of what this used to do.
@@ -1123,12 +1590,36 @@ export class PrintQueue {
 
     // A COPY without the payload. Retaining the base64 would make the history ring hold up to
     // 200 x 1 MiB of bytes nobody will ever send again.
-    this.history.unshift({ ...job, payload_base64: '' });
+    this.history.unshift({
+      ...job,
+      payload_base64: '',
+      // A backup rendered for its own head carries its own bytes; those go too.
+      ...(job.targets ? { targets: job.targets.map(({ payload_base64: _bytes, ...target }) => target) } : {}),
+    });
     while (this.history.length > HISTORY_LIMIT) this.history.pop();
 
     const waiting = this.waiters.get(job.job_id);
     this.waiters.delete(job.job_id);
     for (const resolve of waiting ?? []) resolve(job);
+  }
+
+  /**
+   * Carry a failover job's outcome into its result, which is what the rings remember, the outbox
+   * reports and every replay answers with (contract §3). A single-target job is left untouched.
+   */
+  private stampFailover(job: JobRecord): void {
+    if (!isMulti(job) || !job.result) return;
+    const printed = job.status === 'done' && job.result.ok;
+    if (printed) {
+      job.printed_on = (job.target_index ?? 0) === 0 ? 'primary' : 'backup';
+      job.printer_id_used = job.printer.id;
+    }
+    job.result = {
+      ...job.result,
+      ...(printed ? { printed_on: job.printed_on, printer_id_used: job.printer_id_used } : {}),
+      failed_over: job.failed_over === true,
+      ...(job.source === 'relay' && job.attempt_log ? { attempt_log: trimAttemptLog(job.attempt_log, RESULT_ATTEMPT_LOG) } : {}),
+    };
   }
 
   /**
@@ -1374,6 +1865,54 @@ export function queue(): PrintQueue {
 }
 
 export function describeJob(job: JobRecord): JobView {
-  const { payload_base64: _payload, printer, ...rest } = job;
-  return { ...rest, printer_id: printer.id, printer_name: printer.name, transport: printer.transport };
+  const {
+    payload_base64: _payload, printer, targets, target_attempts: _ta, primary_started_at: _ps, quick_try: _qt, ...rest
+  } = job;
+  const printedOn = job.printed_on ?? job.result?.printed_on ?? (job.status === 'done' && !isMulti(job) ? 'primary' : undefined);
+  return {
+    ...rest,
+    printer_id: printer.id,
+    printer_name: printer.name,
+    transport: printer.transport,
+    targets: (targets ?? [{ printer }]).map((t) => targetView(t.printer)),
+    target_index: job.target_index ?? 0,
+    attempt_log: job.attempt_log ?? [],
+    failed_over: job.failed_over ?? job.result?.failed_over ?? false,
+    ...(printedOn ? { printed_on: printedOn } : {}),
+    phase: phaseOf(job),
+  };
+}
+
+function targetView(printer: PrinterRecord): TargetView {
+  return {
+    printer_id: printer.id,
+    name: printer.name,
+    ...(printer.address ? { address: printer.address, port: printer.port ?? DEFAULT_PRINTER_PORT } : {}),
+  };
+}
+
+/** `ip:port` of a network printer, for the `/print` answer's `target_used`. */
+export function targetAddress(printer: PrinterRecord): string | undefined {
+  return printer.transport === 'network' && printer.address ? `${printer.address}:${printer.port ?? DEFAULT_PRINTER_PORT}` : undefined;
+}
+
+/** KITCHEN_FAILOVER_CONTRACT.md §4.2. */
+export function phaseOf(job: JobRecord): JobPhase {
+  const several = (job.targets?.length ?? 1) > 1;
+  const redirected = (job.target_index ?? 0) > 0;
+  switch (job.status) {
+    case 'queued':
+      if (redirected) return 'redirected';
+      return job.attempts === 0 ? 'queued' : 'retrying';
+    case 'printing':
+      return redirected ? 'redirected' : 'printing';
+    case 'done':
+      return 'completed';
+    case 'expired':
+      return several ? 'failed_all' : 'failed';
+    case 'failed':
+      if (job.result?.printed_certainty && job.result.printed_certainty !== 'none') return 'needs_check';
+      if (job.result?.reason === 'cancelled') return 'failed';
+      return several ? 'failed_all' : 'failed';
+  }
 }
