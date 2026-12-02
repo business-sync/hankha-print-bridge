@@ -34,6 +34,9 @@ before(async () => {
   stateDir = mkdtempSync(join(tmpdir(), 'hankha-server-failover-'));
   process.env.PRINT_BRIDGE_STATE_DIR = stateDir;
   process.env.PRINT_BRIDGE_SEND_TIMEOUT_MS = '2000';
+  // Fake printers listen on random free ports; the ad-hoc port allowlist has its own tests
+  // (origin-guard.test.ts), so it is opened here, as in server.test.ts.
+  process.env.PRINT_BRIDGE_ALLOWED_PORTS = '*';
   resetRegistryCache();
   bridge = createBridgeServer();
   await new Promise<void>((resolve) => bridge.listen(0, '127.0.0.1', resolve));
@@ -59,6 +62,7 @@ after(async () => {
   await backup?.down();
   delete process.env.PRINT_BRIDGE_STATE_DIR;
   delete process.env.PRINT_BRIDGE_SEND_TIMEOUT_MS;
+  delete process.env.PRINT_BRIDGE_ALLOWED_PORTS;
   rmSync(stateDir, { recursive: true, force: true });
   restoreLog?.();
 });
