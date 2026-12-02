@@ -14,7 +14,7 @@ import {
 } from './lan.js';
 import { discoverAll, transportAvailability } from './discovery.js';
 import { isValidEnrollCode, normalizeEnrollCode } from './enroll-code.js';
-import { parseFallback, prepare, targetFrom, type JobRequest } from './jobs.js';
+import { logFallbackDropped, parseFallback, prepare, targetFrom, type FallbackSpec, type JobRequest } from './jobs.js';
 import { log } from './log.js';
 import { collectSnapshot } from './diagnostics.js';
 import { INDEX_CSP, INDEX_HTML } from './page.js';
@@ -133,6 +133,22 @@ function isAllowedAdHocTarget(ip: string, port: number): boolean {
   if (isAllowedPrinterPort(port)) return true;
   const registry = loadRegistry();
   return resolveByAddress(registry, ip, port) !== null || disabledAtAddress(registry, ip, port) !== null;
+}
+
+/**
+ * A backup the caller names by address is an ad-hoc dial exactly like the primary, so it gets the
+ * same printer-port rule (`isAllowedAdHocTarget`). One that fails is dropped with a log line, like
+ * every other unusable backup: the primary is still worth printing on. Backups named by
+ * `printer_id` come from the operator's registry and are not limited by it.
+ */
+function permitFallbackTargets(entries: FallbackSpec[], where: string): FallbackSpec[] {
+  return entries.filter((spec) => {
+    if ('printer_id' in spec) return true;
+    const port = spec.port ?? DEFAULT_PRINTER_PORT;
+    if (isAllowedAdHocTarget(spec.ip, port)) return true;
+    logFallbackDropped(where, spec, `port ${port} is not a printer port`);
+    return false;
+  });
 }
 
 const PORT_NOT_ALLOWED = {
@@ -571,10 +587,11 @@ async function handleLegacyPrint(res: ServerResponse, body: unknown): Promise<vo
     return;
   }
 
+  const fallbackEntries = permitFallbackTargets(fallback.entries, '/print');
   const prepared = prepare(
     printerId
-      ? { printer_id: printerId, payload_base64: raw.payload_base64, fallback: fallback.entries }
-      : { target: { ip: raw.ip as string, port: raw.port as number }, payload_base64: raw.payload_base64, fallback: fallback.entries }
+      ? { printer_id: printerId, payload_base64: raw.payload_base64, fallback: fallbackEntries }
+      : { target: { ip: raw.ip as string, port: raw.port as number }, payload_base64: raw.payload_base64, fallback: fallbackEntries }
   );
   if (!prepared.ok) {
     answer(prepared.status === 413 ? 413 : 400, { ok: false, reason: prepared.reason, errors: prepared.errors });
@@ -704,7 +721,7 @@ async function handleSubmitJob(res: ServerResponse, body: unknown): Promise<void
   }
 
   const request: JobRequest = {
-    fallback: fallback.entries,
+    fallback: permitFallbackTargets(fallback.entries, '/jobs'),
     job_id: typeof raw.job_id === 'string' ? raw.job_id : undefined,
     printer_id: typeof raw.printer_id === 'string' ? raw.printer_id : undefined,
     target,

@@ -34,8 +34,8 @@ before(async () => {
   stateDir = mkdtempSync(join(tmpdir(), 'hankha-server-failover-'));
   process.env.PRINT_BRIDGE_STATE_DIR = stateDir;
   process.env.PRINT_BRIDGE_SEND_TIMEOUT_MS = '2000';
-  // Fake printers listen on random free ports; the ad-hoc port allowlist has its own tests
-  // (origin-guard.test.ts), so it is opened here, as in server.test.ts.
+  // The ephemeral fake printers below sit on ports the ad-hoc allowlist would refuse; the one test
+  // that exercises the allowlist itself switches it back on.
   process.env.PRINT_BRIDGE_ALLOWED_PORTS = '*';
   resetRegistryCache();
   bridge = createBridgeServer();
@@ -129,6 +129,28 @@ describe('POST /print with a fallback', () => {
     });
     assert.equal(status, 200);
     assert.deepEqual(json, { ok: true });
+  });
+
+  it('an ad-hoc backup on a non-printer port is dropped like the primary would be refused', async (t) => {
+    if (!ip) return t.skip('no private LAN interface on this machine');
+    const stray = await new LanIpPrinter(ip).start();
+    const body = {
+      target: { ip, port: backup.port }, payload_base64: b64('ALLOWLIST'),
+      fallback: [{ ip, port: stray.port }],
+    };
+    try {
+      process.env.PRINT_BRIDGE_ALLOWED_PORTS = '9100';
+      const restricted = await post('/jobs', { ...body, job_id: 'allowlist-restricted' });
+      assert.equal(restricted.status, 202);
+      assert.equal(restricted.json.job.targets.length, 1, 'the off-list backup is not a target');
+      process.env.PRINT_BRIDGE_ALLOWED_PORTS = '*';
+      const open = await post('/jobs', { ...body, job_id: 'allowlist-open' });
+      assert.equal(open.status, 202);
+      assert.equal(open.json.job.targets.length, 2, 'with the port allowed it is a target');
+    } finally {
+      process.env.PRINT_BRIDGE_ALLOWED_PORTS = '*';
+      await stray.down();
+    }
   });
 
   for (const [name, fallback] of [
